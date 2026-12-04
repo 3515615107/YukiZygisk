@@ -41,6 +41,20 @@ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 #endif
 
 unsigned long (*yz_kallsyms_lookup_name)(const char *name);
+const struct cred *yz_get_task_cred(struct task_struct *task)
+{
+	const struct cred *cred;
+
+	rcu_read_lock();
+	do {
+		cred = __task_cred(task);
+		if (cred)
+			get_cred(cred);
+	} while (cred != rcu_dereference(task->real_cred));
+	rcu_read_unlock();
+	return cred;
+}
+
 struct file *(*yz_filp_open)(const char *filename, int flags, umode_t mode);
 int (*yz_filp_close)(struct file *file, fl_owner_t id);
 
@@ -60,7 +74,7 @@ static typeof(&close_fd) yz_close_fd_fn;
 #endif
 static int (*yz_task_work_add_fn)(struct task_struct *task,
 				  struct callback_head *twork,
-				  enum task_work_notify_mode mode);
+				  yz_task_work_notify_mode mode);
 static typeof(&copy_from_kernel_nofault) yz_copy_from_kernel_nofault_fn;
 static typeof(&get_task_exe_file) yz_get_task_exe_file_fn;
 static typeof(&kallsyms_lookup_size_offset)
@@ -441,7 +455,7 @@ noinline struct file *yz_get_current_exe_file(void)
 
 YZ_INDIRECT_CALL int yz_task_work_add(struct task_struct *task,
 				      struct callback_head *twork,
-				      enum task_work_notify_mode mode)
+				      yz_task_work_notify_mode mode)
 {
 	if (!yz_task_work_add_fn)
 		return -ENOENT;

@@ -56,8 +56,11 @@ inline bool write_boot_once(const std::string &path, const json::Value &root) {
   if (directory < 0)
     return false;
   struct stat status{};
+  /* Android mounts /dev 0777. The policy file itself is hard-linked with
+   * mode 0600 and verified by uid/mode/size in the kernel, so the writable
+   * parent directory is not a trust boundary here. */
   if (fstat(directory, &status) != 0 || status.st_uid != 0 ||
-      (status.st_mode & 0022)) {
+      (parent != "/dev" && (status.st_mode & 0022))) {
     close(directory);
     errno = EPERM;
     return false;

@@ -35,6 +35,7 @@
 #include "ss/symtab.h"
 #include "xfrm.h"
 
+#include "feature/api.h"
 #include "feature/fixed_policy.h"
 #include <linux/magic.h>
 #include "flask.h"
@@ -44,6 +45,7 @@
 #include "host/policy.h"
 #include "host/policy_ksu.h"
 #include "host/policy_temp.h"
+#include "host/raw_call.h"
 #include "host/runtime.h"
 
 #define YZ_POLICY_PERM_BITS 32
@@ -83,7 +85,11 @@ static struct selinux_policy *yz_sized_policy;
 static u32 yz_sized_seqno;
 static u32 yz_sized_nel;
 static u32 yz_sized_types;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+static typeof(&unregister_lsm_notifier) yz_unregister_policy_notifier;
+#else
 static typeof(&unregister_blocking_lsm_notifier) yz_unregister_policy_notifier;
+#endif
 static typeof(&security_compute_av_user) yz_fp_compute_fn;
 static typeof(&security_context_to_sid) yz_fp_context_fn;
 static typeof(&memfd_fcntl) yz_memfd_fcntl;
@@ -91,65 +97,315 @@ static struct lsm_blob_sizes *yz_selinux_blob_sizes;
 static typeof(&policydb_write) yz_policydb_write;
 static typeof(&policydb_read) yz_policydb_read;
 static typeof(&policydb_destroy) yz_policydb_destroy;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+static typeof(&hashtab_search) yz_hashtab_search;
+#else
 static typeof(&symtab_search) yz_symtab_search;
+#endif
 static typeof(&avtab_search_node) yz_avtab_search_node;
 static typeof(&avtab_insert_nonunique) yz_avtab_insert_nonunique;
 static typeof(&avtab_alloc) yz_avtab_alloc;
 static typeof(&avtab_destroy) yz_avtab_destroy;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 static typeof(&sidtab_search_entry) yz_sidtab_search_entry;
+#endif
 static typeof(&avc_ss_reset) yz_avc_ss_reset;
 static typeof(&selnl_notify_policyload) yz_selnl_notify_policyload;
 static typeof(&selinux_status_update_policyload)
 	yz_selinux_status_update_policyload;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+#include <linux/dcache.h>
+#include <linux/mount.h>
+#include <linux/percpu.h>
+#include <linux/rwlock.h>
+
+/* 4.19 keeps the policy in selinux_state.ss (policydb + sidtab) instead of
+ * the 5.7+ RCU-swapped struct selinux_policy. Provide the same view. */
+struct selinux_policy {
+	struct policydb policydb;
+	struct sidtab *sidtab;
+	u32 latest_granting;
+};
+
+struct yz_selinux_fs_info {
+	struct dentry *bool_dir;
+	unsigned int bool_num;
+	char **bool_pending_names;
+	unsigned int *bool_pending_values;
+	struct dentry *class_dir;
+	unsigned long last_class_ino;
+	bool policy_opened;
+	struct dentry *policycap_dir;
+	struct mutex mutex;
+	unsigned long last_ino;
+	struct selinux_state *state;
+	struct super_block *sb;
+};
+
+static struct selinux_policy *yz_legacy_current_policy;
+static DEFINE_PER_CPU(struct selinux_policy, yz_legacy_pcpu);
+static struct mutex *yz_legacy_sel_mutex;
+static typeof(&sidtab_search) yz_legacy_sidtab_search_fn;
+
+static struct selinux_policy *yz_legacy_current_locked(void)
+{
+	struct selinux_ss *ss;
+	struct selinux_policy *policy;
+
+	if (!yz_selinux_state || !yz_selinux_state->ss)
+		return NULL;
+	ss = yz_selinux_state->ss;
+	policy = yz_legacy_current_policy;
+	if (policy && policy->latest_granting == ss->latest_granting)
+		return policy;
+	/* Policy was replaced outside this module; the kernel owns the data. */
+	kfree(policy);
+	policy = kzalloc(sizeof(*policy), GFP_KERNEL);
+	if (!policy)
+		return NULL;
+	policy->policydb = ss->policydb;
+	policy->sidtab = ss->sidtab;
+	policy->latest_granting = ss->latest_granting;
+	yz_legacy_current_policy = policy;
+	return policy;
+}
+
+static struct selinux_policy *yz_legacy_read_begin(void)
+{
+	struct selinux_policy *policy;
+	struct selinux_ss *ss;
+
+	if (!yz_selinux_state || !yz_selinux_state->ss)
+		return NULL;
+	ss = yz_selinux_state->ss;
+	read_lock(&ss->policy_rwlock);
+	policy = this_cpu_ptr(&yz_legacy_pcpu);
+	policy->policydb = ss->policydb;
+	policy->sidtab = ss->sidtab;
+	policy->latest_granting = ss->latest_granting;
+	return policy;
+}
+
+static void yz_legacy_read_end(void)
+{
+	if (yz_selinux_state && yz_selinux_state->ss)
+		read_unlock(&yz_selinux_state->ss->policy_rwlock);
+}
+
+static u32 yz_legacy_publish_avtab(struct selinux_policy *new_policy)
+{
+	struct selinux_ss *ss = yz_selinux_state->ss;
+	u32 seqno;
+
+	write_lock_irq(&ss->policy_rwlock);
+	ss->policydb.te_avtab = new_policy->policydb.te_avtab;
+	seqno = ++ss->latest_granting;
+	write_unlock_irq(&ss->policy_rwlock);
+	new_policy->latest_granting = seqno;
+	return seqno;
+}
+
+static u32 yz_legacy_publish_full(struct selinux_policy *new_policy)
+{
+	struct selinux_ss *ss = yz_selinux_state->ss;
+	u32 seqno;
+
+	write_lock_irq(&ss->policy_rwlock);
+	ss->policydb = new_policy->policydb;
+	seqno = ++ss->latest_granting;
+	write_unlock_irq(&ss->policy_rwlock);
+	new_policy->latest_granting = seqno;
+	return seqno;
+}
+
+static int yz_legacy_sel_mutex_init(void)
+{
+	unsigned long addr;
+	struct vfsmount *mnt;
+	struct yz_selinux_fs_info *fsi;
+
+	addr = yz_lookup_name_quiet("selinuxfs_mount");
+	if (!addr)
+		return -ENOENT;
+	mnt = *(struct vfsmount **)addr;
+	if (!mnt || !mnt->mnt_sb)
+		return -ENOENT;
+	fsi = mnt->mnt_sb->s_fs_info;
+	if (!fsi)
+		return -ENOENT;
+	yz_legacy_sel_mutex = &fsi->mutex;
+	yz_legacy_sidtab_search_fn =
+		(typeof(yz_legacy_sidtab_search_fn))
+			yz_lookup_callable_quiet("sidtab_search");
+	return yz_legacy_sidtab_search_fn ? 0 : -ENOENT;
+}
+
+static void yz_legacy_sel_lock(void)
+{
+	if (yz_legacy_sel_mutex)
+		mutex_lock(yz_legacy_sel_mutex);
+}
+
+static void yz_legacy_sel_unlock(void)
+{
+	if (yz_legacy_sel_mutex)
+		mutex_unlock(yz_legacy_sel_mutex);
+}
+
+static const char *yz_legacy_sym_name(const struct policydb *db, int sym, u32 idx)
+{
+	if (!db || !db->sym_val_to_name[sym] || !idx)
+		return NULL;
+	return flex_array_get_ptr(db->sym_val_to_name[sym], idx - 1);
+}
+
+static struct avtab_node *yz_legacy_avtab_get(struct avtab *table, u32 i)
+{
+	if (!table || !table->htable)
+		return NULL;
+	return flex_array_get_ptr(table->htable, i);
+}
+
+static int yz_legacy_avtab_set(struct avtab *table, u32 i,
+			       struct avtab_node *node)
+{
+	if (!table || !table->htable)
+		return -EINVAL;
+	return flex_array_put_ptr(table->htable, i, node,
+				  GFP_KERNEL | __GFP_ZERO) ? -ENOMEM : 0;
+}
+
+static struct context *yz_legacy_sidtab_search(struct sidtab *sidtab, u32 sid)
+{
+	if (!sidtab || !sid || !yz_legacy_sidtab_search_fn)
+		return NULL;
+	return (struct context *)yz_raw_call2(
+		(unsigned long)yz_legacy_sidtab_search_fn,
+		(unsigned long)sidtab, (unsigned long)sid);
+}
+
+static struct hashtab *yz_legacy_range_tr(struct policydb *db)
+{
+	return db->range_tr;
+}
+
+static struct type_datum *yz_legacy_type_by_value(struct policydb *db, u32 value)
+{
+	if (!db || !value || value > db->p_types.nprim ||
+	    !db->type_val_to_struct_array)
+		return NULL;
+	return flex_array_get_ptr(db->type_val_to_struct_array, value - 1);
+}
+
+static struct type_datum *yz_legacy_type_by_index(struct policydb *db, u32 index)
+{
+	return yz_legacy_type_by_value(db, index + 1);
+}
+
+static struct ebitmap *yz_legacy_type_attr_map(struct policydb *db, u32 value)
+{
+	if (!db || !value || value > db->p_types.nprim ||
+	    !db->type_attr_map_array)
+		return NULL;
+	return flex_array_get_ptr(db->type_attr_map_array, value - 1);
+}
+
+#define yz_policy_state_locked() yz_legacy_current_locked()
+#define yz_policy_state_read() yz_legacy_read_begin()
+#define yz_policy_state_read_end() yz_legacy_read_end()
+#define yz_policy_state_lock() yz_legacy_sel_lock()
+#define yz_policy_state_unlock() yz_legacy_sel_unlock()
+#define yz_policy_state_assert_locked() do { } while (0)
+#define yz_policy_sym_name(db, sym, idx) yz_legacy_sym_name((db), (sym), (idx))
+#define yz_policy_avtab_get(table, i) yz_legacy_avtab_get((table), (i))
+#define yz_policy_avtab_set(table, i, node) yz_legacy_avtab_set((table), (i), (node))
+#define yz_policy_range_tr(db) yz_legacy_range_tr(db)
+#define yz_policy_type_by_value(db, value) yz_legacy_type_by_value((db), (value))
+#define yz_policy_type_by_index(db, index) yz_legacy_type_by_index((db), (index))
+#define yz_policy_type_attr_map(db, value) yz_legacy_type_attr_map((db), (value))
+#define yz_policy_is_current(policy) ((policy) == yz_legacy_current_policy)
+#else
+#define yz_policy_state_locked() yz_policy_state_locked()
+#define yz_policy_state_read() rcu_dereference(yz_selinux_state->policy)
+#define yz_policy_state_read_end() rcu_read_unlock()
+#define yz_policy_state_lock() mutex_lock(&yz_selinux_state->policy_mutex)
+#define yz_policy_state_unlock() mutex_unlock(&yz_selinux_state->policy_mutex)
+#define yz_policy_state_assert_locked() lockdep_assert_held(&yz_selinux_state->policy_mutex)
+#define yz_policy_sym_name(db, sym, idx) ((db)->sym_val_to_name[(sym)][(idx) - 1])
+#define yz_policy_avtab_get(table, i) ((table)->htable[(i)])
+#define yz_policy_avtab_set(table, i, node) do { (table)->htable[(i)] = (node); } while (0)
+#define yz_policy_range_tr(db) (&(db)->range_tr)
+#define yz_policy_type_by_value(db, value) ((value) && (value) <= (db)->p_types.nprim ? (db)->type_val_to_struct[(value) - 1] : NULL)
+#define yz_policy_type_by_index(db, index) ((db)->type_val_to_struct[(index)])
+#define yz_policy_type_attr_map(db, value) (&(db)->type_attr_map_array[(value) - 1])
+#define yz_policy_is_current(policy) (rcu_access_pointer(yz_selinux_state->policy) == (policy))
+#endif
+
 
 /* These private SELinux functions need not have named old-CFI jump-table
  * entries. Keep each resolved call in its own boundary, including after LTO. */
 static YZ_LEGACY_INDIRECT_CALL int
 yz_call_policydb_write(struct policydb *db, void *fp)
 {
-	return yz_policydb_write(db, fp);
+	return (int)yz_raw_call2((unsigned long)yz_policydb_write,
+				 (unsigned long)db, (unsigned long)fp);
 }
 
 static YZ_LEGACY_INDIRECT_CALL int
 yz_call_policydb_read(struct policydb *db, void *fp)
 {
-	return yz_policydb_read(db, fp);
+	return (int)yz_raw_call2((unsigned long)yz_policydb_read,
+				 (unsigned long)db, (unsigned long)fp);
 }
 
 static YZ_LEGACY_INDIRECT_CALL void
 yz_call_policydb_destroy(struct policydb *db)
 {
-	yz_policydb_destroy(db);
+	yz_raw_call1((unsigned long)yz_policydb_destroy, (unsigned long)db);
 }
 
 static YZ_LEGACY_INDIRECT_CALL void *
 yz_call_symtab_search(struct symtab *table, const char *name)
 {
-	return yz_symtab_search(table, name);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+	return (void *)yz_raw_call2((unsigned long)yz_hashtab_search,
+				    (unsigned long)table->table,
+				    (unsigned long)name);
+#else
+	return (void *)yz_raw_call2((unsigned long)yz_symtab_search,
+				    (unsigned long)table, (unsigned long)name);
+#endif
 }
 
 static YZ_LEGACY_INDIRECT_CALL struct avtab_node *
 yz_call_avtab_search_node(struct avtab *table, struct avtab_key *key)
 {
-	return yz_avtab_search_node(table, key);
+	return (struct avtab_node *)yz_raw_call2(
+		(unsigned long)yz_avtab_search_node, (unsigned long)table,
+		(unsigned long)key);
 }
 
 static YZ_LEGACY_INDIRECT_CALL struct avtab_node *
 yz_call_avtab_insert_nonunique(struct avtab *table, struct avtab_key *key,
 			      struct avtab_datum *datum)
 {
-	return yz_avtab_insert_nonunique(table, key, datum);
+	return (struct avtab_node *)yz_raw_call3(
+		(unsigned long)yz_avtab_insert_nonunique, (unsigned long)table,
+		(unsigned long)key, (unsigned long)datum);
 }
 
 static YZ_LEGACY_INDIRECT_CALL int
 yz_call_avtab_alloc(struct avtab *table, u32 entries)
 {
-	return yz_avtab_alloc(table, entries);
+	return (int)yz_raw_call2((unsigned long)yz_avtab_alloc,
+				 (unsigned long)table,
+				 (unsigned long)entries);
 }
 
 static YZ_LEGACY_INDIRECT_CALL void yz_call_avtab_destroy(struct avtab *table)
 {
-	yz_avtab_destroy(table);
+	yz_raw_call1((unsigned long)yz_avtab_destroy, (unsigned long)table);
 }
 
 static const char *const yz_file_load_perms[] = {
@@ -233,12 +489,21 @@ static const struct yz_runtime_policy_class yz_runtime_policy_classes[] = {
 
 bool yz_policy_base_ready(void)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+	return yz_selinux_state && yz_selinux_blob_sizes && yz_policydb_write &&
+	       yz_policydb_read && yz_policydb_destroy && yz_hashtab_search &&
+	       yz_avtab_search_node && yz_avtab_insert_nonunique &&
+	       yz_avtab_alloc && yz_avtab_destroy && yz_legacy_sidtab_search_fn &&
+	       yz_avc_ss_reset && yz_selnl_notify_policyload &&
+	       yz_selinux_status_update_policyload;
+#else
 	return yz_selinux_state && yz_selinux_blob_sizes && yz_policydb_write &&
 	       yz_policydb_read && yz_policydb_destroy && yz_symtab_search &&
 	       yz_avtab_search_node && yz_avtab_insert_nonunique &&
 	       yz_avtab_alloc && yz_avtab_destroy && yz_sidtab_search_entry &&
 	       yz_avc_ss_reset && yz_selnl_notify_policyload &&
 	       yz_selinux_status_update_policyload;
+#endif
 }
 
 static u32 yz_policy_cred_sid(const struct cred *cred)
@@ -255,22 +520,26 @@ static u32 yz_policy_cred_sid(const struct cred *cred)
 static YZ_LEGACY_INDIRECT_CALL struct context *
 yz_policy_sidtab_search(struct sidtab *sidtab, u32 sid)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	return yz_legacy_sidtab_search(sidtab, sid);
+#else
 	struct sidtab_entry *entry;
 
 	if (!sidtab || !sid || !yz_sidtab_search_entry)
 		return NULL;
 
-	entry = yz_sidtab_search_entry(sidtab, sid);
+	entry = (struct sidtab_entry *)yz_raw_call2(
+		(unsigned long)yz_sidtab_search_entry,
+		(unsigned long)sidtab, (unsigned long)sid);
 	return entry ? &entry->context : NULL;
+#endif
 }
 
 static const char *yz_policy_type_name_by_value(struct policydb *db, u32 type)
 {
 	if (!db || type == 0 || type > db->p_types.nprim)
 		return NULL;
-	if (!db->sym_val_to_name[SYM_TYPES])
-		return NULL;
-	return db->sym_val_to_name[SYM_TYPES][type - 1];
+	return yz_policy_sym_name(db, SYM_TYPES, type);
 }
 
 static const char *yz_policy_class_name_by_value(struct policydb *db,
@@ -278,9 +547,7 @@ static const char *yz_policy_class_name_by_value(struct policydb *db,
 {
 	if (!db || tclass == 0 || tclass > db->p_classes.nprim)
 		return NULL;
-	if (!db->sym_val_to_name[SYM_CLASSES])
-		return NULL;
-	return db->sym_val_to_name[SYM_CLASSES][tclass - 1];
+	return yz_policy_sym_name(db, SYM_CLASSES, tclass);
 }
 
 static u32
@@ -359,9 +626,7 @@ u32 yz_policy_base_direct_allowed_av(const struct yz_policy_key *key)
 	if (!key || !yz_policy_base_ready())
 		return 0;
 
-	policy = rcu_dereference_protected(
-		yz_selinux_state->policy,
-		lockdep_is_held(&yz_selinux_state->policy_mutex));
+	policy = yz_policy_state_locked();
 	if (!policy)
 		return 0;
 
@@ -410,18 +675,18 @@ static int yz_policy_remove_avtab_node(struct policydb *db,
 
 	for (i = 0; i < db->te_avtab.nslot; i++) {
 		prev = NULL;
-		for (cur = db->te_avtab.htable[i]; cur;
+		for (cur = yz_policy_avtab_get(&db->te_avtab, i); cur;
 		     prev = cur, cur = cur->next) {
 			if (cur != node)
 				continue;
 			if (prev)
 				prev->next = cur->next;
 			else
-				db->te_avtab.htable[i] = cur->next;
+				yz_policy_avtab_set(&db->te_avtab, i, cur->next);
 			if (db->te_avtab.nel)
 				db->te_avtab.nel--;
 			cur->next = NULL;
-			removed.htable[0] = cur;
+			yz_policy_avtab_set(&removed, 0, cur);
 			removed.nel = 1;
 			yz_call_avtab_destroy(&removed);
 			db->len -= YZ_POLICY_AVTAB_ALLOWED_SIZE;
@@ -580,9 +845,7 @@ int yz_host_policy_prepare_runtime_current(void)
 		goto out_unlock;
 	}
 
-	policy = rcu_dereference_protected(
-		yz_selinux_state->policy,
-		lockdep_is_held(&yz_selinux_state->policy_mutex));
+	policy = yz_policy_state_locked();
 	if (!policy) {
 		ret = -ENOENT;
 		goto out_unlock;
@@ -766,10 +1029,29 @@ static struct selinux_policy *yz_policy_dup_avtab(struct selinux_policy *old)
 		goto free_policy;
 
 	for (i = 0; i < src->nslot; i++) {
-		struct avtab_node *prev = NULL, *node;
+		struct avtab_node *node;
 
 		if (!(i & 63))
 			cond_resched();
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+		for (node = yz_policy_avtab_get(src, i); node;
+		     node = node->next) {
+			if ((node->key.specified & AVTAB_XPERMS) &&
+			    !node->datum.u.xperms) {
+				ret = -EINVAL;
+				goto free_table;
+			}
+			if (!yz_call_avtab_insert_nonunique(dst, &node->key,
+							    &node->datum)) {
+				ret = -ENOMEM;
+				goto free_table;
+			}
+			dst->nel++;
+		}
+#else
+		{
+		struct avtab_node *prev = NULL;
+
 		for (node = src->htable[i]; node; node = node->next) {
 			struct avtab tail = {.nslot = 1};
 			struct avtab *table = dst;
@@ -800,6 +1082,8 @@ static struct selinux_policy *yz_policy_dup_avtab(struct selinux_policy *old)
 			}
 			dst->nel += tail.nel;
 		}
+		}
+#endif
 	}
 	return policy;
 
@@ -813,13 +1097,18 @@ free_policy:
 static YZ_LEGACY_INDIRECT_CALL void yz_policy_reset_avc(u32 seqno)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
-	yz_avc_ss_reset(seqno);
-	yz_selnl_notify_policyload(seqno);
-	yz_selinux_status_update_policyload(seqno);
+	yz_raw_call1((unsigned long)yz_avc_ss_reset, (unsigned long)seqno);
+	yz_raw_call1((unsigned long)yz_selnl_notify_policyload,
+		     (unsigned long)seqno);
+	yz_raw_call1((unsigned long)yz_selinux_status_update_policyload,
+		     (unsigned long)seqno);
 #else
-	yz_avc_ss_reset(yz_selinux_state->avc, seqno);
-	yz_selnl_notify_policyload(seqno);
-	yz_selinux_status_update_policyload(yz_selinux_state, seqno);
+	yz_raw_call2((unsigned long)yz_avc_ss_reset,
+		     (unsigned long)yz_selinux_state->avc, (unsigned long)seqno);
+	yz_raw_call1((unsigned long)yz_selnl_notify_policyload,
+		     (unsigned long)seqno);
+	yz_raw_call2((unsigned long)yz_selinux_status_update_policyload,
+		     (unsigned long)yz_selinux_state, (unsigned long)seqno);
 #endif
 	selinux_xfrm_notify_policyload();
 }
@@ -835,9 +1124,7 @@ static int yz_policy_begin_edit_locked(struct yz_policy_edit *edit,
 	if (!smp_load_acquire(&yz_selinux_state->initialized))
 		return -EAGAIN;
 
-	old_policy = rcu_dereference_protected(
-		yz_selinux_state->policy,
-		lockdep_is_held(&yz_selinux_state->policy_mutex));
+	old_policy = yz_policy_state_locked();
 	if (!old_policy)
 		return -ENOENT;
 
@@ -868,7 +1155,7 @@ yz_policy_cancel_edit_locked(struct yz_policy_edit *edit)
 static void
 yz_policy_commit_edit_locked(struct yz_policy_edit *edit)
 {
-	lockdep_assert_held(&yz_selinux_state->policy_mutex);
+	yz_policy_state_assert_locked();
 	edit->policy->latest_granting = edit->old_policy->latest_granting + 1;
 	/* KernelSU invalidates stale metadata on false. The edit still commits. */
 	if (!yz_ksu_policy_advance(&edit->policy->policydb, &edit->old_policy->policydb,
@@ -876,9 +1163,18 @@ yz_policy_commit_edit_locked(struct yz_policy_edit *edit)
 				   edit->policy->latest_granting))
 		pr_warn_ratelimited("yukizygisk: KernelSU using backup type lookups at SELinux generation %u\n",
 				    edit->policy->latest_granting);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	if (edit->scope == YZ_POLICY_AVTAB)
+		yz_legacy_publish_avtab(edit->policy);
+	else
+		yz_legacy_publish_full(edit->policy);
+	yz_legacy_current_policy = edit->policy;
+	yz_policy_destroy(edit->old_policy, edit->scope);
+#else
 	rcu_assign_pointer(yz_selinux_state->policy, edit->policy);
 	synchronize_rcu();
 	yz_policy_destroy(edit->old_policy, edit->scope);
+#endif
 	yz_policy_reset_avc(edit->policy->latest_granting);
 	/* Our synchronous reset invalidated the old entry. The policy mutex
 	 * still excludes a host replacement while we record the new one. */
@@ -1008,13 +1304,13 @@ int yz_policy_base_lock(void)
 		mutex_unlock(&yz_policy_lock);
 		return -EOPNOTSUPP;
 	}
-	mutex_lock(&yz_selinux_state->policy_mutex);
+	yz_policy_state_lock();
 	return 0;
 }
 
 void yz_policy_base_unlock(void)
 {
-	mutex_unlock(&yz_selinux_state->policy_mutex);
+	yz_policy_state_unlock();
 	mutex_unlock(&yz_policy_lock);
 }
 
@@ -1070,9 +1366,7 @@ yz_policy_base_get_file_load_keys(
 	if (!ssid || !tsid)
 		return -EINVAL;
 
-	policy = rcu_dereference_protected(
-		yz_selinux_state->policy,
-		lockdep_is_held(&yz_selinux_state->policy_mutex));
+	policy = yz_policy_state_locked();
 	if (!policy)
 		return -ENOENT;
 
@@ -1153,9 +1447,7 @@ yz_policy_base_get_execmem_key(const struct cred *cred,
 	if (!ssid)
 		return -EINVAL;
 
-	policy = rcu_dereference_protected(
-		yz_selinux_state->policy,
-		lockdep_is_held(&yz_selinux_state->policy_mutex));
+	policy = yz_policy_state_locked();
 	if (!policy)
 		return -ENOENT;
 
@@ -1186,7 +1478,12 @@ static int yz_policy_changed(struct notifier_block *nb, unsigned long event,
 {
 	if (event == LSM_POLICY_CHANGE) {
 		WRITE_ONCE(yz_sized_policy, NULL);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+		kfree(yz_legacy_current_policy);
+		yz_legacy_current_policy = NULL;
+#endif
 		yz_fixed_cache_invalidate();
+		yz_lifecycle_policy_changed();
 	}
 	return NOTIFY_DONE;
 }
@@ -1197,19 +1494,29 @@ static struct notifier_block yz_policy_notifier = {
 
 static YZ_LEGACY_INDIRECT_CALL void yz_policy_cache_init(void)
 {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	typeof(&register_lsm_notifier) subscribe =
+	    (void *)yz_lookup_callable_quiet("register_lsm_notifier");
+	typeof(&unregister_lsm_notifier) unsubscribe =
+	    (void *)yz_lookup_callable_quiet("unregister_lsm_notifier");
+#else
 	typeof(&register_blocking_lsm_notifier) subscribe =
 	    (void *)yz_lookup_callable_quiet("register_blocking_lsm_notifier");
 	typeof(&unregister_blocking_lsm_notifier) unsubscribe =
 	    (void *)yz_lookup_callable_quiet("unregister_blocking_lsm_notifier");
+#endif
 
-	if (subscribe && unsubscribe && !subscribe(&yz_policy_notifier))
+	if (subscribe && unsubscribe &&
+	    !yz_raw_call1((unsigned long)subscribe,
+			  (unsigned long)&yz_policy_notifier))
 		yz_unregister_policy_notifier = unsubscribe;
 }
 
 static YZ_LEGACY_INDIRECT_CALL void yz_policy_cache_exit(void)
 {
 	if (yz_unregister_policy_notifier) {
-		yz_unregister_policy_notifier(&yz_policy_notifier);
+		yz_raw_call1((unsigned long)yz_unregister_policy_notifier,
+			     (unsigned long)&yz_policy_notifier);
 		yz_unregister_policy_notifier = NULL;
 	}
 	WRITE_ONCE(yz_sized_policy, NULL);
@@ -1236,8 +1543,13 @@ int yz_host_policy_init(void)
 		(void *)yz_lookup_callable_quiet("policydb_read");
 	yz_policydb_destroy =
 		(void *)yz_lookup_callable_quiet("policydb_destroy");
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+	yz_hashtab_search =
+		(void *)yz_lookup_callable_quiet("hashtab_search");
+#else
 	yz_symtab_search =
 		(void *)yz_lookup_callable_quiet("symtab_search");
+#endif
 	yz_avtab_search_node =
 		(void *)yz_lookup_callable_quiet("avtab_search_node");
 	yz_avtab_insert_nonunique =
@@ -1246,8 +1558,10 @@ int yz_host_policy_init(void)
 		(void *)yz_lookup_callable_quiet("avtab_alloc");
 	yz_avtab_destroy =
 		(void *)yz_lookup_callable_quiet("avtab_destroy");
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	yz_sidtab_search_entry =
 		(void *)yz_lookup_callable_quiet("sidtab_search_entry");
+#endif
 	yz_avc_ss_reset =
 		(void *)yz_lookup_callable_quiet("avc_ss_reset");
 	yz_selnl_notify_policyload =
@@ -1255,6 +1569,9 @@ int yz_host_policy_init(void)
 	yz_selinux_status_update_policyload =
 		(void *)yz_lookup_callable_quiet(
 			"selinux_status_update_policyload");
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+	yz_legacy_sel_mutex_init();
+#endif
 	if (!yz_policy_base_ready()) {
 		pr_warn("yukizygisk: KernelSU-style SELinux policy backend unavailable\n");
 		return 0;
@@ -1292,7 +1609,11 @@ void yz_host_policy_exit(void)
 	yz_policydb_write = NULL;
 	yz_policydb_read = NULL;
 	yz_policydb_destroy = NULL;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+	yz_hashtab_search = NULL;
+#else
 	yz_symtab_search = NULL;
+#endif
 	yz_avtab_search_node = NULL;
 	yz_avtab_insert_nonunique = NULL;
 	yz_avtab_alloc = NULL;
@@ -1302,7 +1623,9 @@ void yz_host_policy_exit(void)
 	yz_mount_daemon_sid = 0;
 	yz_mount_identity_changed = false;
 	yz_avtab_destroy = NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	yz_sidtab_search_entry = NULL;
+#endif
 	yz_avc_ss_reset = NULL;
 	yz_selnl_notify_policyload = NULL;
 	yz_selinux_status_update_policyload = NULL;
@@ -1321,6 +1644,11 @@ static bool yz_policy_sid_has_type(struct selinux_policy *policy, u32 sid,
 	return name && !strcmp(name, type_name);
 }
 
+u32 yz_host_policy_cred_sid(const struct cred *cred)
+{
+	return yz_policy_cred_sid(cred);
+}
+
 bool yz_host_policy_cred_has_type(const struct cred *cred,
 				  const char *type_name)
 {
@@ -1335,10 +1663,12 @@ bool yz_host_policy_cred_has_type(const struct cred *cred,
 	if (!sid)
 		return false;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	rcu_read_lock();
-	policy = rcu_dereference(yz_selinux_state->policy);
+#endif
+	policy = yz_policy_state_read();
 	match = policy && yz_policy_sid_has_type(policy, sid, type_name);
-	rcu_read_unlock();
+	yz_policy_state_read_end();
 	return match;
 }
 
@@ -1346,18 +1676,28 @@ static YZ_LEGACY_INDIRECT_CALL void
 yz_fp_compute(u32 source, u32 target, u16 cls, struct av_decision *decision)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
-	yz_fp_compute_fn(source, target, cls, decision);
+	yz_raw_call4((unsigned long)yz_fp_compute_fn, (unsigned long)source,
+		     (unsigned long)target, (unsigned long)cls,
+		     (unsigned long)decision);
 #else
-	yz_fp_compute_fn(yz_selinux_state, source, target, cls, decision);
+	yz_raw_call5((unsigned long)yz_fp_compute_fn,
+		     (unsigned long)yz_selinux_state, (unsigned long)source,
+		     (unsigned long)target, (unsigned long)cls,
+		     (unsigned long)decision);
 #endif
 }
 static YZ_LEGACY_INDIRECT_CALL int
 yz_fp_context_sid(const char *context, u32 len, u32 *sid, gfp_t flags)
 {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
-	return yz_fp_context_fn(context, len, sid, flags);
+	return (int)yz_raw_call4((unsigned long)yz_fp_context_fn,
+				 (unsigned long)context, (unsigned long)len,
+				 (unsigned long)sid, (unsigned long)flags);
 #else
-	return yz_fp_context_fn(yz_selinux_state, context, len, sid, flags);
+	return (int)yz_raw_call5((unsigned long)yz_fp_context_fn,
+				 (unsigned long)yz_selinux_state,
+				 (unsigned long)context, (unsigned long)len,
+				 (unsigned long)sid, (unsigned long)flags);
 #endif
 }
 #define yz_fp_search yz_call_symtab_search
@@ -1478,7 +1818,7 @@ static int yz_fixed_live_error(struct selinux_policy *policy,
 	 * An AVC reset also invalidates checks begun before the notification. */
 	spin_lock_irqsave(&yz_fixed_cache_lock, flags);
 	if (yz_unregister_policy_notifier && epoch == yz_fixed_cache_epoch &&
-	    rcu_access_pointer(yz_selinux_state->policy) == policy) {
+	    yz_policy_is_current(policy)) {
 		yz_fixed_cache.policy = policy;
 		yz_fixed_cache.generation = generation;
 		yz_fixed_cache.socket_route = socket_route;
@@ -1497,10 +1837,11 @@ int yz_fixed_policy_live_error(const struct cred *cred,
 {
 	int ret;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 	rcu_read_lock();
-	ret = yz_fixed_live_error(rcu_dereference(yz_selinux_state->policy),
-				  cred, detail);
-	rcu_read_unlock();
+#endif
+	ret = yz_fixed_live_error(yz_policy_state_read(), cred, detail);
+	yz_policy_state_read_end();
 	return ret;
 }
 
@@ -1526,9 +1867,7 @@ int yz_fixed_policy_validate(const struct yz_fixed_policy_config *config)
 	ret = yz_policy_base_lock();
 	if (ret)
 		return ret;
-	policy = rcu_dereference_protected(
-	    yz_selinux_state->policy,
-	    lockdep_is_held(&yz_selinux_state->policy_mutex));
+	policy = yz_policy_state_locked();
 	if (!policy || !smp_load_acquire(&yz_selinux_state->initialized))
 		ret = -EAGAIN;
 	else if (!yz_fixed_mount_route_locked(policy, yz_mount_daemon_sid,
@@ -1562,8 +1901,7 @@ int yz_fixed_policy_verify(const struct yz_fixed_policy_config *config,
 		ret = -EAGAIN;
 		goto unlock;
 	}
-	policy = rcu_dereference_protected(yz_selinux_state->policy,
-		lockdep_is_held(&yz_selinux_state->policy_mutex));
+	policy = yz_policy_state_locked();
 	if (!policy) {
 		ret = -EAGAIN;
 		goto unlock;

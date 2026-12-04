@@ -13,6 +13,8 @@
 #include <linux/atomic.h>
 #include <linux/errno.h>
 #include <linux/fdtable.h>
+#include <linux/file.h>
+#include <linux/sched/mm.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -166,7 +168,7 @@ static int yz_ioctl_allow_module_load_policy(void __user *arg)
 		put_task_struct(task);
 		return ret;
 	}
-	cred = get_task_cred(task);
+	cred = yz_get_task_cred(task);
 	payload = fdget(cmd.dirfd);
 	file = fd_file(payload);
 	if (!file) {

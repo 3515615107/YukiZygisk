@@ -19,12 +19,12 @@
 
 struct path;
 
+
 #if defined(__clang__)
-#if __clang_major__ >= 17
-#define YZ_NOCFI __attribute__((no_sanitize("cfi", "kcfi")))
-#else
+/* Only "cfi" is valid for this 4.19 LLVM-CFI kernel. Passing a second,
+ * unknown sanitizer name makes Clang drop the attribute entirely, which
+ * leaves __cfi_slowpath checks on kallsyms-resolved calls. */
 #define YZ_NOCFI __attribute__((no_sanitize("cfi")))
-#endif
 #else
 #define YZ_NOCFI
 #endif
@@ -47,6 +47,7 @@ extern struct file *(*yz_filp_open)(const char *filename, int flags,
 				    umode_t mode);
 extern int (*yz_filp_close)(struct file *file, fl_owner_t id);
 
+const struct cred *yz_get_task_cred(struct task_struct *task);
 struct cred *yz_prepare_creds(void);
 void yz_abort_creds(struct cred *cred);
 const struct cred *yz_override_creds(const struct cred *cred);
@@ -74,7 +75,7 @@ bool yz_lookup_size_offset(unsigned long addr, unsigned long *symbolsize,
 			   unsigned long *offset);
 bool yz_kernel_read_nofault(void *dst, unsigned long src, size_t size);
 int yz_task_work_add(struct task_struct *task, struct callback_head *twork,
-		     enum task_work_notify_mode mode);
+		     yz_task_work_notify_mode mode);
 
 struct callback_head *
 yz_task_work_cancel_match(struct task_struct *task,

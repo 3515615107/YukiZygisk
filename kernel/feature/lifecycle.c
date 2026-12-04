@@ -14,6 +14,7 @@
 #include <linux/hashtable.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/tracepoint.h>
@@ -29,6 +30,7 @@
 #endif
 
 #include "host/host.h"
+#include "host/policy.h"
 #include "internal.h"
 #include "klog.h" // IWYU pragma: keep
 
@@ -52,6 +54,8 @@ static struct yz_lifecycle_child
     yz_lifecycle_children[YZ_LIFECYCLE_MAX_CHILDREN];
 static DEFINE_SPINLOCK(yz_lifecycle_lock);
 static DEFINE_HASHTABLE(yz_lifecycle_pids, 9);
+/* SID of the live zygote process, learned without touching policy locks. */
+static u32 yz_lifecycle_zygote_sid;
 static bool yz_lifecycle_trace_sys_exit_registered;
 static struct tracepoint *yz_lifecycle_trace_sys_exit_tp;
 static struct tracepoint *yz_lifecycle_trace_fork_tp;
@@ -372,9 +376,61 @@ static void yz_lifecycle_setresuid_monitor_exit(void)
 
 #ifdef CONFIG_TRACEPOINTS
 
+static bool yz_lifecycle_zygote_comm(struct task_struct *task)
+{
+	return !strcmp(task->comm, "zygote") ||
+	       !strcmp(task->comm, "zygote64");
+}
+
+/* Capture the SID of the running zygote in process context, before the
+ * fork tracepoint needs it. The zygote's main thread is named "main", so
+ * identify it by its SELinux type here (process context) and cache the SID
+ * that the fork path can compare without taking policy_rwlock. */
+static void yz_lifecycle_discover_zygote_sid(void)
+{
+	struct task_struct *task;
+	u32 sid = 0, cached;
+
+	rcu_read_lock();
+	for_each_process (task) {
+		const struct cred *cred = __task_cred(task);
+
+		if (cred->uid.val != 0 ||
+		    !yz_host_policy_cred_has_type(cred, "zygote"))
+			continue;
+		sid = yz_host_policy_cred_sid(cred);
+		if (sid)
+			break;
+	}
+	rcu_read_unlock();
+
+	cached = READ_ONCE(yz_lifecycle_zygote_sid);
+	if (sid && sid != cached) {
+		WRITE_ONCE(yz_lifecycle_zygote_sid, sid);
+		pr_info("yukizygisk: lifecycle: zygote sid=%u\n", sid);
+	}
+}
+
+static void yz_lifecycle_refresh_sid_work_fn(struct work_struct *work)
+{
+	(void)work;
+	yz_lifecycle_discover_zygote_sid();
+}
+
+static DECLARE_WORK(yz_lifecycle_refresh_sid_work,
+		    yz_lifecycle_refresh_sid_work_fn);
+
+void yz_lifecycle_policy_changed(void)
+{
+	if (READ_ONCE(yz_lifecycle_trace_fork_tp))
+		schedule_work(&yz_lifecycle_refresh_sid_work);
+}
+
 static void yz_lifecycle_on_fork(void *data, struct task_struct *parent,
 				 struct task_struct *child)
 {
+	const struct cred *cred;
+	u32 parent_sid, zygote_sid;
 	bool from_zygote;
 
 	(void)data;
@@ -383,8 +439,26 @@ static void yz_lifecycle_on_fork(void *data, struct task_struct *parent,
 	if (child->pid != child->tgid)
 		return;
 
+	/*
+	 * 4.19 keeps the SELinux policy behind policy_rwlock. Taking that
+	 * lock from the fork tracepoint (preemption disabled) can deadlock
+	 * against a policy writer. Compare the parent's SID with the live
+	 * zygote's SID instead; both are plain cred reads. The zygote's
+	 * command name refreshes the cache after a policy reload.
+	 */
 	rcu_read_lock();
-	from_zygote = yz_host_is_zygote(__task_cred(parent));
+	cred = __task_cred(parent);
+	parent_sid = yz_host_policy_cred_sid(cred);
+	if (cred->uid.val == 0 && yz_lifecycle_zygote_comm(parent)) {
+		if (parent_sid &&
+		    parent_sid != READ_ONCE(yz_lifecycle_zygote_sid))
+			WRITE_ONCE(yz_lifecycle_zygote_sid, parent_sid);
+		from_zygote = true;
+	} else {
+		zygote_sid = READ_ONCE(yz_lifecycle_zygote_sid);
+		from_zygote = parent_sid && zygote_sid &&
+			      parent_sid == zygote_sid;
+	}
 	rcu_read_unlock();
 	if (!from_zygote)
 		return;
@@ -451,12 +525,14 @@ void yz_lifecycle_init(void)
 		return;
 	}
 
+	yz_lifecycle_discover_zygote_sid();
 	yz_lifecycle_setresuid_monitor_init();
 	pr_info("yukizygisk: lifecycle: lifecycle state machine armed\n");
 }
 
 void yz_lifecycle_exit(void)
 {
+	cancel_work_sync(&yz_lifecycle_refresh_sid_work);
 	yz_lifecycle_setresuid_monitor_exit();
 	yz_lifecycle_specialize_events_reset();
 	yz_lifecycle_unregister_tracepoint(&yz_lifecycle_trace_fork_tp,
@@ -480,6 +556,10 @@ void yz_lifecycle_exit(void)
 {
 	yz_lifecycle_reset();
 	yz_fd_handoff_cancel_all();
+}
+
+void yz_lifecycle_policy_changed(void)
+{
 }
 
 #endif /* CONFIG_TRACEPOINTS */

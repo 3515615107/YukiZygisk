@@ -2,6 +2,7 @@
 #define YZ_POLICYDB_CLEANUP_H
 
 #include <linux/overflow.h>
+#include <linux/version.h>
 #include "ss/policydb.h"
 
 static inline bool policydb_snapshot_capacity(const struct policydb *p,
@@ -23,8 +24,13 @@ static inline bool policydb_read_needs_destroy(const struct policydb *p)
 	 * policydb_destroy() clears them on every already-cleaned error path.
 	 */
 	for (i = 0; i < SYM_NUM; i++) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0) && !defined(KSU_COMPAT_HAS_NON_POINTER_SYMTAB_STRUCT)
+		if (p->symtab[i].table && p->symtab[i].table->htable)
+			return true;
+#else
 		if (p->symtab[i].table.htable)
 			return true;
+#endif
 	}
 	return p->policycaps.node || p->permissive_map.node;
 }

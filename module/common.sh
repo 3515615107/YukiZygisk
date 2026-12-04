@@ -14,6 +14,10 @@ yz_detect_kmi() {
 	yz_kernel="$(printf '%s\n' "$yz_release" |
 		sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
 
+	if [ -z "$yz_android" ] && [ "$yz_kernel" = "4.19" ]; then
+		printf 'android17-4.19\n'
+		return 0
+	fi
 	[ -n "$yz_android" ] && [ -n "$yz_kernel" ] || return 1
 	printf '%s-%s\n' "$yz_android" "$yz_kernel"
 }

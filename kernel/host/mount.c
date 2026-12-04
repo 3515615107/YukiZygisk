@@ -25,6 +25,7 @@
 #include <linux/pid.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -35,7 +36,9 @@
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
 #include <linux/vmalloc.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
 #include <uapi/linux/mount.h>
+#endif
 #include <uapi/linux/sched.h>
 
 #include "host/host.h"
@@ -641,7 +644,11 @@ static void yz_install_ns_tw_func(struct callback_head *cb)
 	}
 
 	uptr = u64_to_user_ptr(tw->user_status_ptr);
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
 	if (access_ok(uptr, sizeof(s32)))
+#else
+	if (access_ok(VERIFY_READ, uptr, sizeof(s32)))
+#endif
 		(void)put_user(result, uptr);
 
 	yz_auth_end();
@@ -681,7 +688,7 @@ int yz_host_install_clean_mnt_ns(u8 abi, pid_t pid, u32 generation,
 		return ret;
 	}
 
-	cred = get_task_cred(task);
+	cred = yz_get_task_cred(task);
 	trusted = cred && uid_eq(cred->uid, GLOBAL_ROOT_UID) &&
 		  uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
 		  yz_host_is_zygote(cred);

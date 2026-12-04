@@ -22,6 +22,7 @@ void yz_host_policy_select_temporary(void);
 
 bool yz_host_policy_cred_has_type(const struct cred *cred,
 				  const char *type_name);
+u32 yz_host_policy_cred_sid(const struct cred *cred);
 int yz_host_policy_prepare_runtime_current(void);
 int yz_host_policy_allow_file_current(struct file *file,
 				      struct yz_file_load_policy *state);

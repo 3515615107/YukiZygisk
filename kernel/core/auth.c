@@ -348,6 +348,7 @@ static bool yz_auth_record_exec(struct yz_auth_session *s,
 		struct files_struct *files = current->files;
 		struct fdtable *fdt;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
 		if (role != YZ_VIOLA_ARMED32 || !yz_auth_tango_image(bprm->file) ||
 		    !bprm->have_execfd || bprm->execfd < 0 || !files)
 			return false;
@@ -359,6 +360,11 @@ static bool yz_auth_record_exec(struct yz_auth_session *s,
 		spin_unlock(&files->file_lock);
 		if (!translated)
 			return false;
+#else
+		/* 4.19's linux_binprm has no execfd/have_execfd. Fail closed
+		 * for the translated exec path instead of guessing. */
+		return false;
+#endif
 	}
 	if (atomic_cmpxchg(&s->exec_seen, 0, 1))
 		return false;

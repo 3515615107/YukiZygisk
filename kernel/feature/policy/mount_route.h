@@ -87,7 +87,8 @@ static void yz_socket_range_scan_init(struct yz_socket_range_scan *scan,
 				      struct policydb *db,
 				      struct class_datum *cls)
 {
-	const void *htable = db->range_tr.htable;
+	struct hashtab *range_tr = yz_policy_range_tr(db);
+	const void *htable = range_tr ? range_tr->htable : NULL;
 	struct hashtab_node *node;
 	u32 i;
 
@@ -100,8 +101,8 @@ static void yz_socket_range_scan_init(struct yz_socket_range_scan *scan,
 	scan->default_low = true;
 	if (!htable)
 		return;
-	for (i = 0; i < db->range_tr.size; i++) {
-		for (node = db->range_tr.htable[i]; node; node = node->next) {
+	for (i = 0; i < (range_tr ? range_tr->size : 0); i++) {
+		for (node = range_tr->htable[i]; node; node = node->next) {
 			const struct range_trans *range = node->key;
 
 			if (range->source_type != range->target_type ||
@@ -122,6 +123,7 @@ static bool yz_socket_inherits_low(const struct yz_socket_range_scan *scan,
 				   struct policydb *db, struct class_datum *cls,
 				   u32 owner)
 {
+	struct hashtab *range_tr = yz_policy_range_tr(db);
 	struct hashtab_node *node;
 	unsigned int j;
 	u32 i;
@@ -135,8 +137,8 @@ static bool yz_socket_inherits_low(const struct yz_socket_range_scan *scan,
 		}
 		return true;
 	}
-	for (i = 0; i < db->range_tr.size; i++) {
-		for (node = db->range_tr.htable[i]; node; node = node->next) {
+	for (i = 0; i < (range_tr ? range_tr->size : 0); i++) {
+		for (node = range_tr->htable[i]; node; node = node->next) {
 			const struct range_trans *range = node->key;
 
 			if (range->source_type == owner &&
@@ -152,23 +154,23 @@ static bool yz_host_socket_allows(struct policydb *db, struct class_datum *cls,
 				  u32 source, u32 target, u32 required,
 				  u32 temporary, bool same_low)
 {
-	struct type_datum *const *types = db->type_val_to_struct;
+	struct type_datum *source_type = yz_policy_type_by_value(db, source);
 	struct constraint_node *c;
 	struct ebitmap_node *sn, *tn;
 	u32 s, d;
 
-	if (!types || !types[source - 1] || types[source - 1]->bounds)
+	if (!source_type || source_type->bounds)
 		return false;
 	for (c = cls->constraints; c; c = c->next)
 		if ((c->permissions & required) &&
 		    !yz_socket_constraint(c->expr, source, target, same_low))
 			return false;
 
-	ebitmap_for_each_positive_bit(&db->type_attr_map_array[source - 1], sn,
+	ebitmap_for_each_positive_bit(yz_policy_type_attr_map(db, source), sn,
 				      s)
 	{
 		ebitmap_for_each_positive_bit(
-		    &db->type_attr_map_array[target - 1], tn, d)
+		    yz_policy_type_attr_map(db, target), tn, d)
 		{
 			struct yz_policy_key key = {
 			    .src_type = s + 1,
@@ -195,9 +197,13 @@ static bool yz_optional_socket_client(struct policydb *db, const char *name,
 	struct type_datum *type = yz_call_symtab_search(&db->p_types, name);
 
 	*id = type ? type->value : 0;
-	return !type || (!type->attribute && *id && *id <= db->p_types.nprim &&
-			 db->type_val_to_struct[*id - 1] &&
-			 !db->type_val_to_struct[*id - 1]->attribute);
+	{
+		struct type_datum *resolved =
+		    yz_policy_type_by_value(db, *id);
+		return !type || (!type->attribute && *id &&
+				 *id <= db->p_types.nprim && resolved &&
+				 !resolved->attribute);
+	}
 }
 
 static bool yz_mount_host_allows_app_connect(struct policydb *db, u32 daemon)
@@ -214,15 +220,16 @@ static bool yz_mount_host_allows_app_connect(struct policydb *db, u32 daemon)
 	    yz_call_symtab_search(&db->p_types, "isolated_app");
 	struct class_datum *cls =
 	    yz_call_symtab_search(&db->p_classes, "unix_stream_socket");
-	struct type_datum *const *types = db->type_val_to_struct;
+	struct type_datum *daemon_type;
 	struct yz_socket_range_scan range_scan;
 	u32 t, client, listener, reply, connect, temporary;
 	u32 app_zygote, webview_zygote;
 	bool saw_isolated = false, saw_app = false;
 
+	daemon_type = yz_policy_type_by_value(db, daemon);
 	if (!apps || !apps->attribute || !isolated || isolated->attribute ||
 	    !cls || !daemon || daemon > db->p_types.nprim ||
-	    !types || !types[daemon - 1] || types[daemon - 1]->attribute ||
+	    !daemon_type || daemon_type->attribute ||
 	    db->p_types.nprim > U16_MAX || cls->value > U16_MAX ||
 	    !yz_optional_socket_client(db, "app_zygote", &app_zygote) ||
 	    !yz_optional_socket_client(db, "webview_zygote", &webview_zygote))
@@ -249,8 +256,8 @@ static bool yz_mount_host_allows_app_connect(struct policydb *db, u32 daemon)
 	    !yz_host_socket_allows(db, cls, daemon, daemon, reply, 0, false))
 		return false;
 	for (t = 0; t < db->p_types.nprim; t++) {
-		struct ebitmap *sources = &db->type_attr_map_array[t];
-		struct type_datum *type = db->type_val_to_struct[t];
+		struct ebitmap *sources = yz_policy_type_attr_map(db, t + 1);
+		struct type_datum *type = yz_policy_type_by_index(db, t);
 		bool app;
 
 		if (!type || type->attribute)

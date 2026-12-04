@@ -3,12 +3,11 @@ static struct selinux_policy *yz_fixed_lock_policy(void)
 	struct selinux_policy *policy;
 	int ret;
 
-	mutex_lock(&yz_fp_state->policy_mutex);
-	policy = rcu_dereference_protected(
-	    yz_fp_state->policy, lockdep_is_held(&yz_fp_state->policy_mutex));
+	yz_policy_state_lock();
+	policy = yz_policy_state_locked();
 	ret = yz_fixed_live_error(policy, NULL, NULL);
 	if (ret) {
-		mutex_unlock(&yz_fp_state->policy_mutex);
+		yz_policy_state_unlock();
 		return ERR_PTR(ret);
 	}
 	return policy;
@@ -17,12 +16,11 @@ static struct selinux_policy *yz_fixed_lock_policy(void)
 static const char *yz_fixed_type_name(const struct policydb *db,
 				      const struct context *ctx)
 {
-	const void *names = db->sym_val_to_name[SYM_TYPES];
 	const char *name;
 
-	if (!ctx || !ctx->type || ctx->type > db->p_types.nprim || !names)
+	if (!ctx || !ctx->type || ctx->type > db->p_types.nprim)
 		return "?";
-	name = db->sym_val_to_name[SYM_TYPES][ctx->type - 1];
+	name = yz_policy_sym_name(db, SYM_TYPES, ctx->type);
 	return name ?: "?";
 }
 
@@ -38,7 +36,7 @@ static int yz_fixed_check_access_locked(struct selinux_policy *policy,
 	bool enforcing = true;
 	size_t i;
 
-	lockdep_assert_held(&yz_fp_state->policy_mutex);
+	yz_policy_state_assert_locked();
 	if (!source || !target)
 		return -EINVAL;
 	cls = yz_fp_search(&policy->policydb.p_classes, class_name);
@@ -90,7 +88,7 @@ int yz_fixed_policy_check_execmem(const struct cred *cred)
 		return PTR_ERR(policy);
 	ret = yz_fixed_check_access_locked(policy, sid, sid, "process", perms,
 					   ARRAY_SIZE(perms));
-	mutex_unlock(&yz_fp_state->policy_mutex);
+	yz_policy_state_unlock();
 	return ret;
 }
 
@@ -150,7 +148,7 @@ int yz_fixed_policy_check(struct file *file, const struct cred *cred,
 		return PTR_ERR(policy);
 	ret = yz_fixed_check_file_locked(policy, file, cred, !receive_only,
 					 receive_only, 0);
-	mutex_unlock(&yz_fp_state->policy_mutex);
+	yz_policy_state_unlock();
 	return ret;
 }
 
@@ -225,6 +223,6 @@ int yz_fixed_policy_label(struct file *file, const struct cred *receiver)
 	isec->initialized = LABEL_INITIALIZED;
 	spin_unlock(&isec->lock);
 unlock:
-	mutex_unlock(&yz_fp_state->policy_mutex);
+	yz_policy_state_unlock();
 	return ret;
 }

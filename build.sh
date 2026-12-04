@@ -48,6 +48,7 @@ KMI_TARGETS=(
 	android15-6.6
 	android16-6.12
 	android17-6.18
+	android17-4.19
 )
 
 usage() {

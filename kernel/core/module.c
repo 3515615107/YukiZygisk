@@ -52,6 +52,26 @@ MODULE_PARM_DESC(init_stage_mask,
 		 "Debug stage mask: 0x01 exec, 0x02 events, 0x04 lifecycle, "
 		 "0x08 fd_handoff, 0x10 control, 0x20 bootstrap");
 
+static bool yz_debug_minimal;
+module_param_named(debug_minimal, yz_debug_minimal, bool, 0644);
+MODULE_PARM_DESC(debug_minimal, "Stop after host runtime/policy init for debugging");
+
+static bool yz_debug_skip_auth;
+module_param_named(skip_auth, yz_debug_skip_auth, bool, 0644);
+MODULE_PARM_DESC(skip_auth, "Skip userspace/LKM authentication (debug only)");
+static bool yz_debug_skip_endpoint;
+module_param_named(skip_endpoint, yz_debug_skip_endpoint, bool, 0644);
+MODULE_PARM_DESC(skip_endpoint, "Skip endpoint initialization (debug only)");
+static bool yz_debug_skip_process_exit;
+module_param_named(skip_process_exit, yz_debug_skip_process_exit, bool, 0644);
+MODULE_PARM_DESC(skip_process_exit, "Skip process-exit tracepoint (debug only)");
+static bool yz_debug_skip_policy;
+module_param_named(skip_policy, yz_debug_skip_policy, bool, 0644);
+MODULE_PARM_DESC(skip_policy, "Skip load-policy subsystem (debug only)");
+static bool yz_debug_skip_lsm;
+module_param_named(skip_lsm, yz_debug_skip_lsm, bool, 0644);
+MODULE_PARM_DESC(skip_lsm, "Skip LSM hook backend initialization (debug only)");
+
 #define YZ_INIT_STAGE_EXEC 0x01u
 #define YZ_INIT_STAGE_EVENTS 0x02u
 #define YZ_INIT_STAGE_LIFECYCLE 0x04u
@@ -162,30 +182,54 @@ static noinline int __init yukizygisk_init(void)
 	}
 	yz_stage_host_active = true;
 	pr_info("yukizygisk: init step host done\n");
+	if (yz_debug_minimal) {
+		pr_info("yukizygisk: debug minimal init complete\n");
+		return 0;
+	}
 
 	/* Authentication precedes every business hook. Debug stage masks do
 	 * not bypass the loader check or turn off the control permission gate. */
-	ret = yz_auth_init();
-	if (ret)
-		goto err_control;
-	yz_stage_auth_active = true;
-	ret = yz_endpoint_init();
-	if (ret)
-		goto err_control;
-	yz_stage_endpoint_active = true;
+	if (!yz_debug_skip_auth) {
+		ret = yz_auth_init();
+		if (ret)
+			goto err_control;
+		yz_stage_auth_active = true;
+	} else {
+		pr_info("yukizygisk: init step auth skipped (debug)\n");
+	}
+	if (!yz_debug_skip_endpoint) {
+		ret = yz_endpoint_init();
+		if (ret)
+			goto err_control;
+		yz_stage_endpoint_active = true;
+	} else {
+		pr_info("yukizygisk: init step endpoint skipped (debug)\n");
+	}
 	yz_exit_history_init();
 	yz_stage_history_active = true;
-	ret = yz_process_exit_enable();
-	if (ret)
-		goto err_control;
-	yz_stage_process_exit_active = true;
-	yz_load_policy_enable();
-	yz_stage_policy_active = true;
+	if (!yz_debug_skip_process_exit) {
+		ret = yz_process_exit_enable();
+		if (ret)
+			goto err_control;
+		yz_stage_process_exit_active = true;
+	} else {
+		pr_info("yukizygisk: init step process_exit skipped (debug)\n");
+	}
+	if (!yz_debug_skip_policy) {
+		yz_load_policy_enable();
+		yz_stage_policy_active = true;
+	} else {
+		pr_info("yukizygisk: init step load_policy skipped (debug)\n");
+	}
 
-	pr_info("yukizygisk: init step lsm\n");
-	yz_host_lsm_init();
-	yz_stage_lsm_active = true;
-	pr_info("yukizygisk: init step lsm done\n");
+	if (!yz_debug_skip_lsm) {
+		pr_info("yukizygisk: init step lsm\n");
+		yz_host_lsm_init();
+		yz_stage_lsm_active = true;
+		pr_info("yukizygisk: init step lsm done\n");
+	} else {
+		pr_info("yukizygisk: init step lsm skipped (debug)\n");
+	}
 
 	if (yz_init_stage_mask & YZ_INIT_STAGE_EXEC) {
 		pr_info("yukizygisk: init step exec\n");
@@ -227,7 +271,7 @@ static noinline int __init yukizygisk_init(void)
 		pr_info("yukizygisk: init step fd_handoff skipped\n");
 	}
 
-	{
+	if (yz_init_stage_mask & YZ_INIT_STAGE_CONTROL) {
 		pr_info("yukizygisk: init step control\n");
 		ret = yukizygisk_control_init();
 		if (ret) {
@@ -237,9 +281,11 @@ static noinline int __init yukizygisk_init(void)
 		}
 		yz_stage_control_active = true;
 		pr_info("yukizygisk: init step control done\n");
+	} else {
+		pr_info("yukizygisk: init step control skipped\n");
 	}
 
-	{
+	if (yz_init_stage_mask & YZ_INIT_STAGE_BOOTSTRAP) {
 		pr_info("yukizygisk: init step bootstrap\n");
 		ret = yukizygisk_bootstrap_init();
 		if (ret) {
@@ -248,6 +294,8 @@ static noinline int __init yukizygisk_init(void)
 		}
 		yz_stage_bootstrap_active = true;
 		pr_info("yukizygisk: init step bootstrap done\n");
+	} else {
+		pr_info("yukizygisk: init step bootstrap skipped\n");
 	}
 
 	yz_module_sysfs_hide();

@@ -45,11 +45,12 @@ yukizygisk-objs := \
 	feature/fd_handoff.o
 
 ccflags-y += -I$(src)
+ccflags-y += -include $(src)/compat.h
 VIOLA_BUILD_DIR ?= $(src)/../build/viola
 ccflags-y += -I$(src)/../shared/viola -I$(VIOLA_BUILD_DIR)
-CFLAGS_core/viola_shared.o += -std=gnu11
-CFLAGS_core/viola_monocypher.o += -std=gnu11 -DVIOLA_NO_ARGON2
-CFLAGS_core/viola_ed25519.o += -std=gnu11
+CFLAGS_viola_shared.o += -std=gnu11
+CFLAGS_viola_monocypher.o += -std=gnu11 -DVIOLA_NO_ARGON2
+CFLAGS_viola_ed25519.o += -std=gnu11
 ifneq ($(strip $(VIOLA_KMI_ID)),)
 ccflags-y += -DVIOLA_KMI_ID=$(VIOLA_KMI_ID) -DVIOLA_BUILD_KMI=$(VIOLA_KMI_ID)
 endif
@@ -58,10 +59,11 @@ ccflags-y += -I$(objtree)/security/selinux
 ccflags-y += -I$(srctree)/security/selinux/include
 ccflags-y += -I$(srctree)/security/selinux/ss
 ccflags-y += -Wno-declaration-after-statement
+ccflags-y += -Wno-gcc-compat
 ccflags-y += -Wno-missing-braces
 ccflags-y += -Wno-unused-function
 ccflags-y += -Wno-unused-variable
-CFLAGS_host/policy.o += -DDYNAMIC_DEBUG_MODULE
+CFLAGS_policy.o += -DDYNAMIC_DEBUG_MODULE
 
 # Module sysfs metadata is private to the target kernel. Probe its allocation
 # layout so backports use the matching cleanup, independently of the version.
@@ -70,10 +72,10 @@ ifeq ($(wildcard $(yz-module-sysfs-src)),)
 yz-module-sysfs-src := $(srctree)/kernel/module.c
 endif
 ifneq ($(shell sed -n '/^struct module_notes_attrs {/,/^};/p' $(yz-module-sysfs-src) | grep -c 'struct attribute_group grp'),0)
-CFLAGS_core/module_sysfs.o += -DYZ_MODULE_NOTES_USE_GROUP
+CFLAGS_module_sysfs.o += -DYZ_MODULE_NOTES_USE_GROUP
 endif
 ifneq ($(shell grep -c 'kfree(sect_attrs->grp.bin_attrs)' $(yz-module-sysfs-src)),0)
-CFLAGS_core/module_sysfs.o += -DYZ_MODULE_SECT_SEPARATE_BIN_ATTRS
+CFLAGS_module_sysfs.o += -DYZ_MODULE_SECT_SEPARATE_BIN_ATTRS
 endif
 
 ifneq ($(shell grep -q __flush_dcache_area $(srctree)/arch/arm64/include/asm/cacheflush.h; echo $$?),0)

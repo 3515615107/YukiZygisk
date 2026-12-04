@@ -38,20 +38,20 @@ static int yz_fixed_verify_file_type(struct policydb *db)
 	if (!file_attr || !file_attr->attribute || !trusted ||
 	    !trusted->attribute || !domain || !domain->attribute ||
 	    !domain->value || domain->value > db->p_types.nprim ||
-	    !db->sym_val_to_name[SYM_TYPES][domain->value - 1] ||
-	    strcmp(db->sym_val_to_name[SYM_TYPES][domain->value - 1], "domain"))
+	    !yz_policy_sym_name(db, SYM_TYPES, domain->value) ||
+	    strcmp(yz_policy_sym_name(db, SYM_TYPES, domain->value), "domain"))
 		return -EINVAL;
 	if (!type)
 		return -ENOENT;
 	if (type->attribute || !type->primary || !type->value ||
 	    type->value > db->p_types.nprim ||
-	    !db->sym_val_to_name[SYM_TYPES][type->value - 1] ||
-	    strcmp(db->sym_val_to_name[SYM_TYPES][type->value - 1],
+	    !yz_policy_sym_name(db, SYM_TYPES, type->value) ||
+	    strcmp(yz_policy_sym_name(db, SYM_TYPES, type->value),
 		   YZ_FIXED_FILE_TYPE))
 		return -EEXIST;
 
 	/* An additional attribute can grant access through unrelated rules. */
-	map = &db->type_attr_map_array[type->value - 1];
+	map = yz_policy_type_attr_map(db, type->value);
 	ebitmap_for_each_positive_bit(map, node, bit)
 	{
 		if (bit != type->value - 1 && bit != file_attr->value - 1 &&
@@ -88,8 +88,8 @@ static int yz_fixed_verify_rules(struct policydb *db,
 	daemon_type = yz_fp_search(&db->p_types, daemon);
 	if (!daemon_type || !daemon_type->primary || daemon_type->attribute ||
 	    !daemon_type->value || daemon_type->value > db->p_types.nprim ||
-	    !db->sym_val_to_name[SYM_TYPES][daemon_type->value - 1] ||
-	    strcmp(db->sym_val_to_name[SYM_TYPES][daemon_type->value - 1],
+	    !yz_policy_sym_name(db, SYM_TYPES, daemon_type->value) ||
+	    strcmp(yz_policy_sym_name(db, SYM_TYPES, daemon_type->value),
 		   daemon))
 		return -EINVAL;
 	for (j = 0; j < ARRAY_SIZE(yz_fixed_rules); j++) {

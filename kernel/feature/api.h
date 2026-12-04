@@ -30,6 +30,7 @@ void yz_events_init(void);
 void yz_events_exit(void);
 void yz_lifecycle_init(void);
 void yz_lifecycle_exit(void);
+void yz_lifecycle_policy_changed(void);
 void yz_fd_handoff_init(void);
 void yz_fd_handoff_exit(void);
 void yz_fd_handoff_cancel_all(void);
