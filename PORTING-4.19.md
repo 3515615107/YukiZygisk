@@ -70,7 +70,12 @@ in this tree:
 
 ## Build
 
-The environment used for the final package:
+The repository also provides `.github/workflows/build-4.19.yml`, which builds
+the exact `android_kernel_oneplus_sm8250@a961d4df4774` kernel tree with
+`clang-r596125`, compiles `android17-4.19` (KMI ID 10), packages the module
+with the P-521 development certificate, and publishes a GitHub pre-release.
+
+The manual environment used for the original package:
 
 ```sh
 export VIOLA_PYTHON=/root/yukizygisk-venv/bin/python
