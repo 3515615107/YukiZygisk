@@ -187,6 +187,7 @@ jobs:
             android16-6.12) kmi_id=7 ;;
             android17-6.18-kg5) kmi_id=8 ;;
             android17-6.18-kg6) kmi_id=9 ;;
+            android17-4.19) kmi_id=10 ;;
             *) echo "Unsupported KMI: $KMI"; exit 1 ;;
           esac
 

@@ -590,7 +590,7 @@ try {
 		throw "Invalid KMI: $($script:Kmi)"
 	}
 
-	$kmiNames = @('android12-5.10','android13-5.10','android13-5.15','android14-5.15','android14-6.1','android15-6.6','android16-6.12','android17-6.18-kg5','android17-6.18-kg6')
+	$kmiNames = @('android12-5.10','android13-5.10','android13-5.15','android14-5.15','android14-6.1','android15-6.6','android16-6.12','android17-6.18-kg5','android17-6.18-kg6','android17-4.19')
 	$script:KmiId = [Array]::IndexOf($kmiNames, $script:Kmi) + 1
 	if ($script:KmiId -le 0) { throw "Unsupported KMI: $script:Kmi" }
 

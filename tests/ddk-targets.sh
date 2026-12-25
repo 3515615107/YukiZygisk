@@ -46,6 +46,7 @@ check_target() {
 touch "$HOME/.ddk/source"
 check_target android16-6.12 android16-6.12 <<<local
 check_target android17-6.18-kg5 android17-6.18-kg5
+check_target android17-4.19 android17-4.19
 printf 'docker\n' >"$HOME/.ddk/mode"
 check_target android17-6.18-kg6 android17-6.18-kg6-20261202
 DDK_RELEASE=20990101 check_target android16-6.12 android16-6.12-20990101
@@ -53,5 +54,5 @@ DDK_RELEASE=20990101 check_target android16-6.12 android16-6.12-20990101
 rm "$HOME/.ddk/mode" "$HOME/.ddk/source"
 DDK_ROOT="$PWD/absent" bash ./build.sh kernel --all-kmis --skip-viola --no-strip <<<2
 [[ "$(<"$HOME/.ddk/source")" == 2 ]]
-[[ "$(grep -c '^build ' calls)" == 9 && "$(grep -c '^clean ' calls)" == 9 ]]
+[[ "$(grep -c '^build ' calls)" == 10 && "$(grep -c '^clean ' calls)" == 10 ]]
 grep -qx 'build android13-5.10-20261202' calls

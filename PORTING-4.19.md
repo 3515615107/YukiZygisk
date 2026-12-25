@@ -76,10 +76,11 @@ The environment used for the final package:
 export VIOLA_PYTHON=/root/yukizygisk-venv/bin/python
 export ANDROID_NDK=/root/android-ndk-r30
 export GNUPGHOME=/root/yukizygisk-gnupg
-# Upstream Viola now requires ECDSA P-521 + SHA512 certificates. Regenerate
-# the development primary/signing subkey pair; the old Ed25519 key and
-# dev-public.asc are rejected by tools/viola.py.
-DEV_KEY=<P-521 signing subkey fingerprint>
+# Development certificate in dev-public.asc is ECDSA P-521 + SHA512:
+#   primary fingerprint: 5A882C086F8BFCAD8F6B0B97189403B2C80D0B6E
+#   signing subkey:      09D5118511197201E9E10359B1B55FA38F1F0DF2
+# Import the matching dev secret key into GNUPGHOME before signing.
+DEV_KEY=09D5118511197201E9E10359B1B55FA38F1F0DF2
 DEV_PUB=/root/YukiZygisk/dev-public.asc
 ```
 
@@ -149,9 +150,10 @@ Before merging the current upstream branch, the original v0.5.0 port produced:
 - Staged LKM: `build/out/lkm/android17-4.19_yukizygisk.ko`
   (SHA-256 `bbcb35c6edf823cc9b6f18f2afd600211edbc7acc8380e4060458df481ebac40`).
 
-Those binaries use KMI ID 9 and the old Viola protocol, so they are not
-compatible with the merged upstream tree. Rebuild and re-sign after changing
-the target to KMI ID 10 and regenerating the P-521 development certificate.
+Those binaries use the pre-merge KMI ID 9 and the old Viola protocol, so they
+are not compatible with the current tree. The current build target is KMI ID
+10 and `dev-public.asc` has been replaced with the P-521 development
+certificate; rebuild and sign packages against this configuration.
 
 ## Recovery
 
