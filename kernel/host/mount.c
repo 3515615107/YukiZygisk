@@ -30,6 +30,7 @@
 #include <linux/pgtable.h>
 #include <linux/pid.h>
 #include <linux/printk.h>
+#include <linux/ptrace.h>
 #include <linux/random.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>

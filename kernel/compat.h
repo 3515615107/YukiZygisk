@@ -33,4 +33,11 @@ typedef bool yz_task_work_notify_mode;
 #define kfree_sensitive(p) kzfree(p)
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
+/* 4.19 arm64 names block mappings with *_sect() instead of *_leaf(). */
+#define p4d_leaf(p4d) (false)
+#define pud_leaf(pud) pud_sect(pud)
+#define pmd_leaf(pmd) pmd_sect(pmd)
+#endif
+
 #endif /* _YUKIZYGISK_COMPAT_H */
