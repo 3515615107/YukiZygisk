@@ -70,6 +70,13 @@
 #include "host/runtime.h"
 #include "uapi/yukizygisk.h"
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
+/* 4.19 folds p4d, so there is no leaf representation to inspect. */
+#ifndef p4d_leaf
+#define p4d_leaf(p4d) (false)
+#endif
+#endif
+
 #define YZ_PER_USER_RANGE 100000
 #define YZ_AID_WEBVIEW_ZYGOTE 1053
 #define YZ_UMOUNT_MAX_TARGETS 512
