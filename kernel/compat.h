@@ -28,4 +28,9 @@ typedef bool yz_task_work_notify_mode;
 #define MODULE_IMPORT_NS(ns)
 #endif
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+/* 4.19 still exposes kzfree() for zeroing frees. */
+#define kfree_sensitive(p) kzfree(p)
+#endif
+
 #endif /* _YUKIZYGISK_COMPAT_H */

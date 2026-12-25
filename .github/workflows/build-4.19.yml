@@ -137,11 +137,11 @@ jobs:
           test -x clang-r596125/bin/clang++
           clang-r596125/bin/clang --version | head -n 1
 
-      - name: Cache kernel ccache
-        uses: actions/cache@v4
+      - name: Restore kernel ccache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-${{ runner.os }}-clang-r596125-v1
+          key: ccache-${{ runner.os }}-clang-r596125-${{ github.run_id }}
           restore-keys: |
             ccache-${{ runner.os }}-clang-r596125-
 
@@ -153,6 +153,13 @@ jobs:
           set -euo pipefail
           mkdir -p "$CCACHE_DIR"
           bash scripts/ci/build_kernel.sh 2>&1 | tee "$GITHUB_WORKSPACE/kernel-build.log"
+
+      - name: Save kernel ccache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-clang-r596125-${{ github.run_id }}
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -194,16 +201,18 @@ jobs:
           grep -q '^fpr:::::::::'"$VIOLA_DEV_KEY"':' "$RUNNER_TEMP/secret-keys.txt"
           echo "GNUPGHOME=$signing_home" >> "$GITHUB_ENV"
 
-      - name: Prepare Viola build context for the 4.19 LKM
+      - name: Build Viola loader and context for the 4.19 LKM
         run: |
           set -euo pipefail
-          ./build.sh prepare \
+          ./build.sh viola \
             --kmi android17-4.19 \
             --android-platform android-37 \
             --viola-profile dev \
             --viola-key "$VIOLA_DEV_KEY" \
             --viola-public-key "$GITHUB_WORKSPACE/dev-public.asc"
           test -s build/viola/viola_build.h
+          test -s build/viola/viola_loader.h
+          test -s build/out/viola
 
       - name: Build YukiZygisk 4.19 LKM
         run: |
@@ -265,7 +274,7 @@ jobs:
             --viola-profile dev \
             --viola-key "$VIOLA_DEV_KEY" \
             --viola-public-key "$GITHUB_WORKSPACE/dev-public.asc" \
-            --skip-kernel
+            --skip-kernel --skip-viola
 
       - name: Verify and stage package
         id: package
