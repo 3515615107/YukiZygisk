@@ -1049,12 +1049,12 @@ static struct selinux_policy *yz_policy_dup_avtab(struct selinux_policy *old)
 			if ((node->key.specified & AVTAB_XPERMS) &&
 			    !node->datum.u.xperms) {
 				ret = -EINVAL;
-				goto free_table;
+				goto free_scratch;
 			}
 			if (!yz_call_avtab_insert_nonunique(dst, &node->key,
 							    &node->datum)) {
 				ret = -ENOMEM;
-				goto free_table;
+				goto free_scratch;
 			}
 			dst->nel++;
 		}
