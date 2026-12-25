@@ -5,29 +5,50 @@
 #include <unistd.h>
 
 namespace yukizygisk::linker {
-void prepare_fork() noexcept {}
-void after_fork(bool) noexcept {}
-bool mapping_changed() noexcept { return false; }
+void after_fork_child_local() noexcept {}
 Library::~Library() = default;
 Library::Library(Library &&other) noexcept : state_(other.state_) {
   other.state_ = nullptr;
 }
+Library &Library::operator=(Library &&other) noexcept {
+  if (this != &other) {
+    state_ = other.state_;
+    other.state_ = nullptr;
+  }
+  return *this;
+}
+PremapOutcome Library::premap(int, const char *, int, bool, bool, int,
+                              int (*)(int)) noexcept {
+  return PremapOutcome::Failed;
+}
+bool Library::activate() noexcept { return false; }
+bool Library::is_premapped() const noexcept { return false; }
 Execution::Execution(const Library &, bool admitted) noexcept
     : active_(admitted) {}
 Execution::~Execution() = default;
 PrivateImage::~PrivateImage() = default;
-std::shared_ptr<PrivateImage> private_image(const void *) { return {}; }
-std::shared_ptr<PrivateImage> private_image(dev_t, ino_t, bool *ambiguous) {
+yukiplt::Result<PrivateImagePtr> private_image(const void *) {
+  return PrivateImagePtr{};
+}
+yukiplt::Result<PrivateImagePtr> private_image(dev_t, uint64_t,
+                                               bool *ambiguous) {
   if (ambiguous)
     *ambiguous = false;
-  return {};
+  return PrivateImagePtr{};
 }
-std::vector<std::shared_ptr<PrivateImage>> private_images() { return {}; }
+yukiplt::Result<PrivateImages> private_images() { return PrivateImages{}; }
 #include "plt_batch.inc"
 } // namespace yukizygisk::linker
 extern "C" pid_t __real_fork() { return fork(); }
-extern "C" int core_system_iterate_phdr(int (*callback)(dl_phdr_info *, size_t,
-                                                        void *),
-                                        void *data) {
+extern "C" int __real_dl_iterate_phdr(int (*callback)(dl_phdr_info *, size_t,
+                                                      void *),
+                                      void *data) {
   return dl_iterate_phdr(callback, data);
+}
+extern "C" void yukilinker_c_exception_after_fork_child(pid_t) {}
+extern "C" bool yukilinker_c_exception_boundary_active(void) { return false; }
+extern "C" bool yukilinker_c_handoff_release_dependencies(void) { return true; }
+extern "C" bool yukilinker_c_handoff_adopt_anonymous_loader(uintptr_t, size_t,
+                                                            void *) {
+  return false;
 }

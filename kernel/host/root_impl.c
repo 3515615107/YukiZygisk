@@ -26,6 +26,7 @@
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
+#include "feature/api.h"
 #include "host/host.h"
 #include "host/root_impl.h"
 #include "host/runtime.h"
@@ -36,9 +37,8 @@
 #define YZ_KP_SCAN_CHUNK PAGE_SIZE
 #define YZ_KP_SCAN_OVERLAP YZ_KP_SYMBOL_SIZE
 #define YZ_KP_MAX_SYMBOL_WALK 256
-#define YZ_KP_MAX_SCAN_RANGE (512UL * 1024 * 1024)
 #define YZ_KP_MAX_VMAP_RANGE (64UL * 1024 * 1024)
-#define YZ_KP_MAX_VMAP_AREAS 4096
+#define YZ_KP_MAX_VMAP_AREAS 512
 #define YZ_KP_VM_FLAGS 0x44UL
 #define YZ_KP_SU_NAME "su_get_path"
 
@@ -59,7 +59,6 @@ struct yz_kp_vmap_area {
 		unsigned long subtree_max_size;
 		struct vm_struct *vm;
 	};
-	unsigned long flags;
 };
 
 struct yz_kp_vmap_pool {
@@ -113,6 +112,11 @@ static struct yz_policy_cache __rcu *yz_policy_cache;
 yz_ksu_is_allow_uid_fn yz_ksu_is_allow_uid_ptr;
 yz_ksu_uid_should_umount_fn yz_ksu_uid_should_umount_ptr;
 yz_ksu_get_allow_list_fn yz_ksu_get_allow_list_ptr;
+typedef bool (*yz_ksu_is_dynamic_mgr_fn)(uid_t uid);
+typedef uid_t (*yz_ksu_superkey_get_mgr_fn)(void);
+static unsigned long yz_ksu_manager_uid_addr;
+static yz_ksu_is_dynamic_mgr_fn yz_ksu_is_dynamic_mgr_ptr;
+static yz_ksu_superkey_get_mgr_fn yz_ksu_superkey_get_mgr_ptr;
 
 const char *(*yz_ap_su_get_path)(void);
 int (*yz_ap_is_su_allow_uid)(uid_t uid);
@@ -247,7 +251,66 @@ int yz_host_install_policy_cache(struct file *file)
 		synchronize_rcu();
 		kvfree(old);
 	}
+	yz_endpoint_refresh_policy();
 	return 0;
+}
+
+bool yz_host_export_policy_snapshot(struct yz_uid_policy_snap_entry *entries,
+				    u32 capacity, u32 *out_count,
+				    bool *out_default_umount,
+				    u32 *out_manager_appid, bool *out_complete)
+{
+	const struct yz_policy_cache *cache;
+	bool default_umount = false;
+	bool complete = false;
+	u32 manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
+	u32 count = 0;
+	u32 i;
+
+	if (!yz_host_policy_uses_fallback()) {
+		if (out_count)
+			*out_count = 0;
+		if (out_default_umount)
+			*out_default_umount = false;
+		if (out_manager_appid)
+			*out_manager_appid = YZ_SNAPSHOT_MANAGER_NONE;
+		if (out_complete)
+			*out_complete = false;
+		return false;
+	}
+
+	rcu_read_lock();
+	cache = rcu_dereference(yz_policy_cache);
+	if (cache) {
+		default_umount = cache->default_should_umount;
+		complete = cache->complete;
+		manager_appid = cache->manager_appid == YZ_POLICY_REFRESH_ALL
+				    ? YZ_SNAPSHOT_MANAGER_NONE
+				    : cache->manager_appid;
+		for (i = 0; i < cache->count; ++i) {
+			if (entries && count < capacity) {
+				entries[count].uid = cache->entries[i].uid;
+				entries[count].flags =
+				    cache->entries[i].should_umount
+					? YZ_UID_POLICY_F_SHOULD_UMOUNT
+					: 0U;
+				count++;
+			} else {
+				complete = false;
+			}
+		}
+	}
+	rcu_read_unlock();
+
+	if (out_count)
+		*out_count = count;
+	if (out_default_umount)
+		*out_default_umount = default_umount;
+	if (out_manager_appid)
+		*out_manager_appid = manager_appid;
+	if (out_complete)
+		*out_complete = complete;
+	return complete;
 }
 
 static int yz_policy_cache_lookup(uid_t uid, bool *should_umount)
@@ -407,145 +470,134 @@ static bool yz_kp_scan_chunk(unsigned long base, const char *buf, size_t len)
 	return false;
 }
 
-static bool yz_kp_scan_range(unsigned long start, unsigned long end,
-			     const char *tag)
-{
-	char *buf;
+struct yz_kp_vmap_cursor {
+	unsigned long head;
 	unsigned long pos;
+};
 
-	if (!yz_valid_kernel_addr(start) || !yz_valid_kernel_addr(end) ||
-	    end <= start || end - start > YZ_KP_MAX_SCAN_RANGE) {
-		pr_warn("yukizygisk: skip KP %s scan, bad range [%lx, %lx)\n",
-			tag, start, end);
+struct yz_kp_scan {
+	char buf[YZ_KP_SCAN_CHUNK + YZ_KP_SCAN_OVERLAP];
+	struct yz_kp_vmap_cursor cursors[];
+};
+
+static bool yz_kp_scan_vmap_area(const struct yz_kp_vmap_area *va, char *buf)
+{
+	struct vm_struct vm;
+	unsigned long size;
+	unsigned long off;
+
+	if (!yz_valid_kernel_addr(va->va_start) ||
+	    !yz_valid_kernel_addr(va->va_end) || va->va_end <= va->va_start)
 		return false;
-	}
 
-	buf = kmalloc(YZ_KP_SCAN_CHUNK + YZ_KP_SCAN_OVERLAP, GFP_KERNEL);
-	if (!buf)
+	size = va->va_end - va->va_start;
+	if (size < YZ_KP_SYMBOL_SIZE || size > YZ_KP_MAX_VMAP_RANGE ||
+	    !yz_valid_kernel_addr((unsigned long)va->vm) ||
+	    !yz_kernel_read_nofault(&vm, (unsigned long)va->vm, sizeof(vm)) ||
+	    (unsigned long)vm.addr != va->va_start || vm.size != size ||
+	    vm.flags != YZ_KP_VM_FLAGS)
 		return false;
 
-	for (pos = start; pos < end; pos += YZ_KP_SCAN_CHUNK) {
-		size_t len = min_t(unsigned long,
-				   YZ_KP_SCAN_CHUNK + YZ_KP_SCAN_OVERLAP,
-				   end - pos);
+	for (off = 0; off < size; off += YZ_KP_SCAN_CHUNK) {
+		unsigned long pos = va->va_start + off;
+		size_t len = min_t(unsigned long, size - off,
+				   YZ_KP_SCAN_CHUNK + YZ_KP_SCAN_OVERLAP);
 
-		if (!yz_kernel_read_nofault(buf, pos, len))
-			continue;
-		if (yz_kp_scan_chunk(pos, buf, len)) {
-			kfree(buf);
-			pr_info("yukizygisk: APatch KP symbol table found in %s range [%lx, %lx)\n",
-				tag, start, end);
+		if (yz_kernel_read_nofault(buf, pos, len) &&
+		    yz_kp_scan_chunk(pos, buf, len))
 			return true;
-		}
 	}
-
-	kfree(buf);
 	return false;
 }
 
-static bool yz_kp_scan_kernel_image(void)
+/*
+ * KP registers a high mapping. Walk the address-sorted busy lists from
+ * their tails, one area per node per round, sharing one probe budget.
+ */
+static bool yz_kp_scan_vmap_lists(unsigned long first_head, unsigned int nr,
+				 unsigned int *remaining)
 {
-	unsigned long start = yz_lookup_callable_quiet("_text");
-	unsigned long end = yz_lookup_callable_quiet("_end");
+	struct yz_kp_scan *scan;
+	bool first = true;
+	bool found = false;
 
-	if (!yz_valid_kernel_addr(start))
-		start = yz_lookup_callable_quiet("_stext");
-
-	return yz_kp_scan_range(start, end, "kernel image");
-}
-
-static bool yz_kp_scan_vmap_list(unsigned long head_addr, const char *tag)
-{
-	struct yz_kp_vmap_area va;
-	struct list_head head;
-	unsigned long pos;
-	int count = 0;
-
-	if (!yz_valid_kernel_addr(head_addr) ||
-	    !yz_kernel_read_nofault(&head, head_addr, sizeof(head)))
+	scan = kmalloc(struct_size(scan, cursors, nr), GFP_KERNEL);
+	if (!scan)
 		return false;
 
-	pos = (unsigned long)head.next;
-	while (yz_valid_kernel_addr(pos) && pos != head_addr &&
-	       count++ < YZ_KP_MAX_VMAP_AREAS) {
-		unsigned long va_addr =
-			pos - offsetof(struct yz_kp_vmap_area, list);
-		struct vm_struct vm;
-		unsigned long size;
+	while (nr && *remaining) {
+		unsigned int active = 0;
+		unsigned int i;
 
-		if (!yz_kernel_read_nofault(&va, va_addr, sizeof(va)))
-			break;
+		for (i = 0; i < nr && *remaining; i++) {
+			struct yz_kp_vmap_cursor cursor;
+			struct yz_kp_vmap_area va;
+			unsigned long addr;
 
-		if (yz_valid_kernel_addr(va.va_start) &&
-		    yz_valid_kernel_addr(va.va_end) &&
-		    va.va_end > va.va_start) {
-			size = va.va_end - va.va_start;
-			if (size >= YZ_KP_SYMBOL_SIZE &&
-			    size <= YZ_KP_MAX_VMAP_RANGE &&
-			    yz_valid_kernel_addr((unsigned long)va.vm) &&
-			    yz_kernel_read_nofault(&vm, (unsigned long)va.vm,
-						   sizeof(vm)) &&
-			    (unsigned long)vm.addr == va.va_start &&
-			    vm.size == size && vm.flags == YZ_KP_VM_FLAGS) {
-				pr_info("yukizygisk: scanning APatch-like vmap [%lx, %lx) caller=%px\n",
-					va.va_start, va.va_end, vm.caller);
-				if (yz_kp_scan_range(va.va_start, va.va_end,
-						     tag))
-					return true;
+			if (first) {
+				struct list_head head;
+
+				cursor.head = first_head +
+					i * sizeof(struct yz_kp_vmap_node);
+				if (!yz_valid_kernel_addr(cursor.head) ||
+				    !yz_kernel_read_nofault(&head, cursor.head,
+							    sizeof(head)))
+					continue;
+				cursor.pos = (unsigned long)head.prev;
+			} else {
+				cursor = scan->cursors[i];
 			}
+			if (cursor.pos == cursor.head ||
+			    !yz_valid_kernel_addr(cursor.pos))
+				continue;
+
+			(*remaining)--;
+			addr = cursor.pos - offsetof(struct yz_kp_vmap_area, list);
+			if (!yz_kernel_read_nofault(&va, addr, sizeof(va)))
+				continue;
+			if (yz_kp_scan_vmap_area(&va, scan->buf)) {
+				found = true;
+				goto out;
+			}
+
+			cursor.pos = (unsigned long)va.list.prev;
+			scan->cursors[active++] = cursor;
 		}
-
-		pos = (unsigned long)va.list.next;
+		first = false;
+		nr = active;
 	}
-
-	return false;
-}
-
-static bool yz_kp_scan_vmap_nodes(void)
-{
-	unsigned long nodes_sym = yz_lookup_callable_quiet("vmap_nodes");
-	unsigned long nr_sym = yz_lookup_callable_quiet("nr_vmap_nodes");
-	struct yz_kp_vmap_node *nodes;
-	unsigned int nr;
-	unsigned int i;
-
-	if (!yz_valid_kernel_addr(nodes_sym) ||
-	    !yz_valid_kernel_addr(nr_sym) ||
-	    !yz_kernel_read_nofault(&nodes, nodes_sym, sizeof(nodes)) ||
-	    !yz_kernel_read_nofault(&nr, nr_sym, sizeof(nr)) ||
-	    !yz_valid_kernel_addr((unsigned long)nodes) || nr == 0 || nr > 1024)
-		return false;
-
-	for (i = 0; i < nr; i++) {
-		unsigned long head_addr = (unsigned long)&nodes[i].busy.head;
-
-		if (yz_kp_scan_vmap_list(head_addr, "vmalloc"))
-			return true;
-	}
-
-	return false;
-}
-
-static bool yz_kp_scan_legacy_vmap_list(void)
-{
-	unsigned long head_addr = yz_lookup_callable_quiet("vmap_area_list");
-
-	if (!yz_valid_kernel_addr(head_addr))
-		return false;
-
-	return yz_kp_scan_vmap_list(head_addr, "vmalloc");
+out:
+	kfree(scan);
+	return found;
 }
 
 static bool yz_kp_scan_symbols(void)
 {
-	if (yz_kp_scan_kernel_image())
-		return true;
-	if (yz_kp_scan_vmap_nodes())
-		return true;
-	if (yz_kp_scan_legacy_vmap_list())
-		return true;
+	unsigned long nodes_sym = yz_lookup_callable_quiet("vmap_nodes");
+	unsigned long nr_sym = yz_lookup_callable_quiet("nr_vmap_nodes");
+	struct yz_kp_vmap_node *nodes;
+	unsigned int remaining = YZ_KP_MAX_VMAP_AREAS;
+	unsigned int nr;
+	unsigned long head;
 
-	pr_info("yukizygisk: APatch KP symbol table not found in scanned memory\n");
+	if (yz_valid_kernel_addr(nodes_sym) && yz_valid_kernel_addr(nr_sym) &&
+	    yz_kernel_read_nofault(&nodes, nodes_sym, sizeof(nodes)) &&
+	    yz_kernel_read_nofault(&nr, nr_sym, sizeof(nr)) &&
+	    yz_valid_kernel_addr((unsigned long)nodes) && nr && nr <= 1024) {
+		head = (unsigned long)&nodes[0].busy.head;
+		if (yz_kp_scan_vmap_lists(head, nr, &remaining))
+			return true;
+	}
+
+	if (remaining) {
+		head = yz_lookup_callable_quiet("vmap_area_list");
+		if (yz_valid_kernel_addr(head) &&
+		    yz_kp_scan_vmap_lists(head, 1, &remaining))
+			return true;
+	}
+
+	pr_info("yukizygisk: APatch KP symbol table not found after checking %u vmalloc areas\n",
+		YZ_KP_MAX_VMAP_AREAS - remaining);
 	return false;
 }
 
@@ -620,6 +672,17 @@ static bool yz_ksu_detect(bool *policy_available)
 			if (addr && yz_valid_kernel_addr(addr))
 				yz_ksu_is_allow_uid_ptr = (void *)addr;
 		}
+		addr = yz_lookup_name_quiet("ksu_manager_appid");
+		if (!addr || !yz_valid_kernel_addr(addr))
+			addr = yz_lookup_name_quiet("ksu_manager_uid");
+		if (addr && yz_valid_kernel_addr(addr))
+			yz_ksu_manager_uid_addr = addr;
+		addr = yz_lookup_callable_quiet("ksu_is_dynamic_manager_uid");
+		if (addr && yz_valid_kernel_addr(addr))
+			yz_ksu_is_dynamic_mgr_ptr = (void *)addr;
+		addr = yz_lookup_callable_quiet("superkey_get_manager_uid");
+		if (addr && yz_valid_kernel_addr(addr))
+			yz_ksu_superkey_get_mgr_ptr = (void *)addr;
 	}
 
 	if (yz_ksu_module_present) {
@@ -679,6 +742,9 @@ int yz_host_root_detect(void)
 	yz_ksu_is_allow_uid_ptr = NULL;
 	yz_ksu_uid_should_umount_ptr = NULL;
 	yz_ksu_get_allow_list_ptr = NULL;
+	yz_ksu_manager_uid_addr = 0;
+	yz_ksu_is_dynamic_mgr_ptr = NULL;
+	yz_ksu_superkey_get_mgr_ptr = NULL;
 
 	ksu_seen = yz_ksu_detect(&ksu_policy_available);
 	if (ksu_seen && !ksu_policy_available)
@@ -693,6 +759,9 @@ int yz_host_root_detect(void)
 	if (yz_force_policy_fallback) {
 		ksu_policy_available = false;
 		yz_ksu_uid_should_umount_ptr = NULL;
+		yz_ksu_manager_uid_addr = 0;
+		yz_ksu_is_dynamic_mgr_ptr = NULL;
+		yz_ksu_superkey_get_mgr_ptr = NULL;
 		yz_ap_get_mod_exclude = NULL;
 	}
 
@@ -784,6 +853,79 @@ YZ_INDIRECT_CALL int yz_host_uid_should_umount(uid_t uid,
 	case YZ_ROOT_OWNER_NONE:
 	default:
 		return -EOPNOTSUPP;
+	}
+}
+
+YZ_INDIRECT_CALL bool yz_host_uid_is_manager(uid_t uid, bool *is_manager)
+{
+	const struct yz_policy_cache *cache;
+	u32 appid;
+	u32 raw_mgr = (u32)-1;
+	bool known = false;
+
+	if (!is_manager)
+		return false;
+	*is_manager = false;
+	if (!READ_ONCE(yz_root_policy_allowed))
+		return false;
+
+	switch (READ_ONCE(yz_root_owner)) {
+	case YZ_ROOT_OWNER_KERNELPATCH:
+		return true;
+	case YZ_ROOT_OWNER_KERNELSU:
+		appid = (u32)uid % 100000U;
+		if (appid < 10000U || appid > 19999U)
+			return true;
+		if (yz_ksu_superkey_get_mgr_ptr) {
+			u32 suid = (u32)yz_ksu_superkey_get_mgr_ptr();
+
+			if (suid != (u32)-1) {
+				u32 sappid = suid % 100000U;
+
+				if (sappid >= 10000U && sappid <= 19999U) {
+					if (sappid == appid) {
+						*is_manager = true;
+						return true;
+					}
+					known = true;
+				}
+			}
+		}
+		if (yz_ksu_is_dynamic_mgr_ptr &&
+		    yz_ksu_is_dynamic_mgr_ptr(uid)) {
+			*is_manager = true;
+			return true;
+		}
+		if (yz_ksu_manager_uid_addr &&
+		    yz_kernel_read_nofault(&raw_mgr, yz_ksu_manager_uid_addr,
+					   sizeof(raw_mgr))) {
+			if (raw_mgr != (u32)-1) {
+				u32 mgr_appid = raw_mgr % 100000U;
+
+				if (mgr_appid >= 10000U &&
+				    mgr_appid <= 19999U && mgr_appid == appid) {
+					*is_manager = true;
+					return true;
+				}
+			}
+			known = true;
+		}
+		if (!known || !yz_ksu_manager_uid_addr) {
+			rcu_read_lock();
+			cache = rcu_dereference(yz_policy_cache);
+			if (cache && cache->complete) {
+				if (cache->manager_appid !=
+					YZ_POLICY_REFRESH_ALL &&
+				    cache->manager_appid == appid)
+					*is_manager = true;
+				known = true;
+			}
+			rcu_read_unlock();
+		}
+		return known;
+	case YZ_ROOT_OWNER_NONE:
+	default:
+		return false;
 	}
 }
 
@@ -902,5 +1044,8 @@ void yz_host_root_exit(void)
 	yz_ksu_is_allow_uid_ptr = NULL;
 	yz_ksu_uid_should_umount_ptr = NULL;
 	yz_ksu_get_allow_list_ptr = NULL;
+	yz_ksu_manager_uid_addr = 0;
+	yz_ksu_is_dynamic_mgr_ptr = NULL;
+	yz_ksu_superkey_get_mgr_ptr = NULL;
 	yz_ap_clear_symbols();
 }

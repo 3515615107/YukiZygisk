@@ -25,6 +25,7 @@
 #include <linux/string.h>
 #include <linux/version.h>
 
+#include "host/config_guard.h"
 #include "host/root_impl.h"
 #include "host/runtime.h"
 
@@ -60,8 +61,8 @@ int (*yz_filp_close)(struct file *file, fl_owner_t id);
 
 static struct cred *(*yz_prepare_creds_fn)(void);
 static void (*yz_abort_creds_fn)(struct cred *cred);
-static const struct cred *(*yz_override_creds_fn)(const struct cred *cred);
-static void (*yz_revert_creds_fn)(const struct cred *cred);
+static typeof(&override_creds) yz_override_creds_fn;
+static typeof(&revert_creds) yz_revert_creds_fn;
 static ssize_t (*yz_kernel_read_fn)(struct file *file, void *buf,
 				    size_t count, loff_t *pos);
 static ssize_t (*yz_kernel_write_fn)(struct file *file, const void *buf,
@@ -469,10 +470,15 @@ static int yz_resolve_runtime_symbols(void)
 	yz_prepare_creds_fn =
 		(void *)yz_lookup_callable_quiet("prepare_creds");
 	yz_abort_creds_fn = (void *)yz_lookup_callable_quiet("abort_creds");
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	/* Both helpers are inline in ACK 6.18. revert_creds now returns a pointer. */
+	yz_override_creds_fn = override_creds;
+	yz_revert_creds_fn = revert_creds;
+#else
 	yz_override_creds_fn =
 		(void *)yz_lookup_callable_quiet("override_creds");
-	yz_revert_creds_fn =
-		(void *)yz_lookup_callable_quiet("revert_creds");
+	yz_revert_creds_fn = (void *)yz_lookup_callable_quiet("revert_creds");
+#endif
 	yz_filp_open = (void *)yz_lookup_callable_quiet("filp_open");
 	yz_filp_close = (void *)yz_lookup_callable_quiet("filp_close");
 	yz_kernel_read_fn =
@@ -565,6 +571,12 @@ int yz_host_runtime_init(void)
 	ret = yz_init_symbol_resolver();
 	if (ret)
 		return ret;
+
+	ret = yz_host_config_guard_check();
+	if (ret) {
+		yz_host_runtime_exit();
+		return ret;
+	}
 
 	ret = yz_resolve_runtime_symbols();
 	if (ret) {

@@ -59,19 +59,21 @@ static int memory_file(size_t size) {
 }
 
 struct StatePage {
-  int writable = memory_file(static_cast<size_t>(getpagesize()));
+  size_t bytes;
+  int writable;
   int readonly = -1;
   yz_endpoint_state *page = nullptr;
 
-  explicit StatePage(uint32_t abi = ep::kAbi) {
+  explicit StatePage(uint32_t abi = ep::kAbi,
+                     size_t page_bytes = static_cast<size_t>(getpagesize()))
+      : bytes(page_bytes), writable(memory_file(page_bytes)) {
     assert(fchmod(writable, 0400) == 0);
     char path[64];
     snprintf(path, sizeof(path), "/proc/self/fd/%d", writable);
     readonly = open(path, O_RDONLY | O_CLOEXEC);
     assert(readonly >= 0);
-    page = static_cast<yz_endpoint_state *>(mmap(nullptr, getpagesize(),
-                                                 PROT_READ | PROT_WRITE,
-                                                 MAP_SHARED, writable, 0));
+    page = static_cast<yz_endpoint_state *>(
+        mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, writable, 0));
     assert(page != MAP_FAILED);
     page->version = YZ_ENDPOINT_VERSION;
     page->size = sizeof(*page);
@@ -79,7 +81,7 @@ struct StatePage {
   }
 
   ~StatePage() {
-    munmap(page, getpagesize());
+    munmap(page, bytes);
     close(readonly);
     close(writable);
   }
@@ -113,6 +115,33 @@ struct StatePage {
     for (size_t i = 1; i < words.size(); ++i)
       __atomic_store_n(target + i, words[i], __ATOMIC_RELAXED);
     __atomic_store_n(&page->sequence, sequence + 2, __ATOMIC_RELEASE);
+  }
+
+  void publish_snapshot(const yz_child_snapshot &next) {
+    auto *snap = reinterpret_cast<yz_child_snapshot *>(
+        reinterpret_cast<uint8_t *>(page) + YZ_CHILD_SNAPSHOT_OFFSET);
+    const uint32_t sequence =
+        __atomic_load_n(&snap->sequence, __ATOMIC_RELAXED);
+    __atomic_store_n(&snap->sequence, sequence + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    const size_t header_words =
+        offsetof(yz_child_snapshot, entries) / sizeof(uint32_t);
+    const size_t clamped_entries =
+        next.entry_count <= YZ_UID_POLICY_SNAP_MAX ? next.entry_count : 0;
+    const size_t total_words =
+        header_words +
+        (clamped_entries * (sizeof(yz_uid_policy_entry) / sizeof(uint32_t)));
+    std::array<uint32_t, sizeof(yz_child_snapshot) / sizeof(uint32_t)> words{};
+    memcpy(words.data(), &next, sizeof(next));
+    auto *target = reinterpret_cast<uint32_t *>(snap);
+    for (size_t i = 1; i < total_words; ++i)
+      __atomic_store_n(target + i, words[i], __ATOMIC_RELAXED);
+    if (next.entry_count > YZ_UID_POLICY_SNAP_MAX) {
+      const size_t count_word =
+          offsetof(yz_child_snapshot, entry_count) / sizeof(uint32_t);
+      __atomic_store_n(target + count_word, next.entry_count, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&snap->sequence, sequence + 2, __ATOMIC_RELEASE);
   }
 };
 
@@ -161,6 +190,7 @@ static void readonly_and_layout() {
     assert(!mapping.map(page.writable, abi) && errno == EPROTO);
     assert(!mapping.map(page.readonly, 3 - abi) && errno == EPROTO);
     assert(mapping.map(page.readonly, abi));
+    assert(mapping.mapped_size() == static_cast<size_t>(getpagesize()));
     yz_endpoint_state snapshot{};
     assert(mapping.read(snapshot) && snapshot.available == 0 &&
            snapshot.abi == abi);
@@ -180,6 +210,16 @@ static void readonly_and_layout() {
     __atomic_store_n(&page.page->sequence, 2, __ATOMIC_RELEASE);
     page.page->version++;
     assert(!mapping.read(snapshot) && errno == EPROTONOSUPPORT);
+
+    /* P3S compatibility: 4K task mapping 16K kernel endpoint shmem. */
+    StatePage page16k(abi, 16384);
+    ep::Mapping mapping16k;
+    assert(mapping16k.map(page16k.readonly, abi));
+    assert(mapping16k.mapped_size() == 16384U);
+    assert(mapping16k.read(snapshot) && snapshot.abi == abi);
+
+    StatePage bad_size(abi, 12288);
+    assert(!mapping16k.map(bad_size.readonly, abi) && errno == EPROTO);
   }
 }
 
@@ -394,6 +434,165 @@ static void congested_connections() {
   }
 }
 
+static void child_snapshot_and_policy() {
+  StatePage page;
+  ep::Mapping mapping;
+  assert(mapping.map(page.readonly, ep::kAbi));
+
+  auto *snap_mem = reinterpret_cast<yz_child_snapshot *>(
+      reinterpret_cast<uint8_t *>(page.page) + YZ_CHILD_SNAPSHOT_OFFSET);
+  snap_mem->version = YZ_CHILD_SNAPSHOT_VERSION + 1;
+  snap_mem->size = sizeof(yz_child_snapshot);
+  yz_child_snapshot out{};
+  assert(!mapping.read_snapshot(out) && errno == EPROTONOSUPPORT);
+
+  snap_mem->version = YZ_CHILD_SNAPSHOT_VERSION;
+  snap_mem->size = sizeof(yz_child_snapshot) - 4;
+  assert(!mapping.read_snapshot(out) && errno == EPROTONOSUPPORT);
+
+  yz_child_snapshot invalid_count{};
+  invalid_count.version = YZ_CHILD_SNAPSHOT_VERSION;
+  invalid_count.size = sizeof(invalid_count);
+  invalid_count.flags = YZ_SNAP_F_VALID;
+  invalid_count.entry_count = YZ_UID_POLICY_SNAP_MAX + 1;
+  page.publish_snapshot(invalid_count);
+  assert(!mapping.read_snapshot(out) && errno == EPROTO);
+
+  yz_child_snapshot sample{};
+  sample.version = YZ_CHILD_SNAPSHOT_VERSION;
+  sample.size = sizeof(sample);
+  sample.flags = YZ_SNAP_F_VALID | YZ_SNAP_F_POLICY_COMPLETE |
+                 YZ_SNAP_F_DEFAULT_UMOUNT | YZ_SNAP_F_KERNEL_UMOUNT_ENABLED |
+                 YZ_SNAP_F_MODULE_MOUNTED;
+  sample.yz_config_raw = 0x02010001U;
+  sample.total_modules = 3;
+  sample.catalog_cookie = 0x1122334455667788ULL;
+  sample.suspended_mask_low64 = 0x2ULL;
+  sample.reported_success_masks_low64[0] = 0x5ULL;
+  sample.reported_success_masks_low64[1] = 0x3ULL;
+  sample.reported_zygote_generations[0] = 17;
+  sample.reported_zygote_generations[1] = 23;
+  sample.clean_mnt_ns_generations[0] = 17;
+  sample.clean_mnt_ns_generations[1] = 23;
+  sample.manager_appid = 10500;
+  sample.entry_count = 3;
+  sample.prctl_option = 0x3580a4c1U;
+  sample.prctl_cookie = 0x9988776655443322ULL;
+  sample.entries[0] = {10123U, YZ_UID_POLICY_F_GRANTED_ROOT};
+  sample.entries[1] = {10500U, YZ_UID_POLICY_F_SHOULD_UMOUNT};
+  sample.entries[2] = {1010124U, YZ_UID_POLICY_F_SHOULD_UMOUNT};
+  page.publish_snapshot(sample);
+  uintptr_t page_addr = 0;
+  assert(mapping.read_snapshot(out, &page_addr));
+  assert(page_addr != 0 &&
+         (page_addr & (static_cast<uintptr_t>(getpagesize()) - 1U)) == 0);
+  assert(out.catalog_cookie == sample.catalog_cookie);
+  assert(out.reported_zygote_generations[0] == 17 &&
+         out.reported_zygote_generations[1] == 23);
+  assert(out.reported_success_masks_low64[0] == 0x5ULL &&
+         out.reported_success_masks_low64[1] == 0x3ULL);
+  assert(out.clean_mnt_ns_generations[0] == 17 &&
+         out.clean_mnt_ns_generations[1] == 23);
+  assert(out.prctl_option == sample.prctl_option);
+  assert(out.prctl_cookie == sample.prctl_cookie);
+  assert(out.entry_count == 3);
+
+  uint32_t flags = 0;
+  assert(!ep::lookup_uid_flags(out, 0, &flags));
+  assert(ep::lookup_uid_flags(out, 10123U, &flags) &&
+         flags == YZ_UID_POLICY_F_GRANTED_ROOT);
+  // Manager UID across primary and secondary users must never umount.
+  assert(ep::lookup_uid_flags(out, 10500U, &flags) && flags == 0);
+  assert(ep::lookup_uid_flags(out, 1010500U, &flags) && flags == 0);
+  // Explicit multi-user entry and complete-table default umount.
+  assert(ep::lookup_uid_flags(out, 1010124U, &flags) &&
+         flags == YZ_UID_POLICY_F_SHOULD_UMOUNT);
+  assert(ep::lookup_uid_flags(out, 10222U, &flags) &&
+         flags == YZ_UID_POLICY_F_SHOULD_UMOUNT);
+
+  out.flags &= ~YZ_SNAP_F_DEFAULT_UMOUNT;
+  assert(ep::lookup_uid_flags(out, 10222U, &flags) && flags == 0);
+  out.flags &= ~YZ_SNAP_F_POLICY_COMPLETE;
+  assert(!ep::lookup_uid_flags(out, 10222U, &flags));
+  assert(ep::lookup_uid_flags(out, 10123U, &flags) &&
+         flags == YZ_UID_POLICY_F_GRANTED_ROOT);
+
+  uintptr_t rejected_addr = 123;
+  yz_child_snapshot malformed = sample;
+  malformed.prctl_reserved = 1U;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out, &rejected_addr) && errno == EPROTO &&
+         rejected_addr == 0);
+
+  malformed = sample;
+  malformed.prctl_option = 0x80000001U;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out) && errno == EPROTO);
+
+  malformed = sample;
+  malformed.prctl_cookie = 0;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out) && errno == EPROTO);
+
+  malformed = sample;
+  malformed.prctl_option = 0;
+  page.publish_snapshot(malformed);
+  assert(!mapping.read_snapshot(out) && errno == EPROTO);
+
+  malformed.prctl_cookie = 0;
+  page.publish_snapshot(malformed);
+  page_addr = 0;
+  assert(mapping.read_snapshot(out, &page_addr) && out.prctl_option == 0 &&
+         out.prctl_cookie == 0 && page_addr != 0);
+
+  yz_child_snapshot cur = sample;
+  cur.total_modules = 0;
+  cur.catalog_cookie = 0x10000000ULL;
+  cur.entry_count = 1;
+  cur.entries[0] = {10000U, 0U};
+  page.publish_snapshot(cur);
+
+  std::atomic<bool> finished{false};
+  std::thread writer([&] {
+    for (uint32_t iter = 1; iter <= 10000; ++iter) {
+      cur.total_modules = iter;
+      cur.catalog_cookie = 0x10000000ULL + iter;
+      if (iter & 1U) {
+        cur.prctl_option = 0U;
+        cur.prctl_cookie = 0ULL;
+      } else {
+        cur.prctl_option = sample.prctl_option;
+        cur.prctl_cookie = sample.prctl_cookie;
+      }
+      cur.entry_count = 1;
+      cur.entries[0] = {10000U + iter, iter & 1U};
+      page.publish_snapshot(cur);
+    }
+    finished.store(true, std::memory_order_release);
+  });
+  size_t ok_reads = 0;
+  do {
+    yz_child_snapshot snap{};
+    if (mapping.read_snapshot(snap)) {
+      assert(snap.entry_count == 1);
+      assert(snap.catalog_cookie == 0x10000000ULL + snap.total_modules);
+      if (snap.total_modules & 1U) {
+        assert(snap.prctl_option == 0U && snap.prctl_cookie == 0ULL);
+      } else {
+        assert(snap.prctl_option == sample.prctl_option &&
+               snap.prctl_cookie == sample.prctl_cookie);
+      }
+      assert(snap.entries[0].uid == 10000U + snap.total_modules);
+      assert(snap.entries[0].flags == (snap.total_modules & 1U));
+      ++ok_reads;
+    } else {
+      assert(errno == EAGAIN);
+    }
+  } while (!finished.load(std::memory_order_acquire));
+  writer.join();
+  assert(ok_reads > 0);
+}
+
 int main() {
   assert(getuid() == 0);
   const auto before = descriptor_count();
@@ -403,6 +602,7 @@ int main() {
   bootstrap_ownership();
   bootstrap_publication();
   congested_connections();
+  child_snapshot_and_policy();
   assert(descriptor_count() == before);
   puts("PASS: random endpoints, readonly pages, dual ABI layout, restart, "
        "publication, bootstrap ownership and connection congestion");

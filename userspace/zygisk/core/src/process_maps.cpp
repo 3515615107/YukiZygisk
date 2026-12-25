@@ -4,10 +4,11 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <memory>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
+#include <utility>
 
 namespace yukizygisk {
 namespace {
@@ -41,7 +42,8 @@ bool number(const char *&cursor, const char *end, T &value, int base) noexcept {
   return true;
 }
 
-bool parse(const char *line, size_t length, MapInfo &map) {
+bool parse(const char *line, size_t length, MapInfo &map,
+           std::string_view &path) noexcept {
   const char *cursor = line;
   const char *end = line + length;
   uintptr_t begin = 0, limit = 0;
@@ -59,8 +61,7 @@ bool parse(const char *line, size_t length, MapInfo &map) {
   if (!separator(cursor, end) || !number(cursor, end, offset, 16) ||
       !separator(cursor, end) || !number(cursor, end, major_id, 16) ||
       !consume(cursor, end, ':') || !number(cursor, end, minor_id, 16) ||
-      !separator(cursor, end) || !number(cursor, end, inode, 10) ||
-      inode > std::numeric_limits<ino_t>::max())
+      !separator(cursor, end) || !number(cursor, end, inode, 10))
     return false;
   if (cursor != end && !separator(cursor, end))
     return false;
@@ -76,56 +77,64 @@ bool parse(const char *line, size_t length, MapInfo &map) {
   map.is_private = p == 'p';
   map.offset = offset;
   map.dev = makedev(major_id, minor_id);
-  map.inode = static_cast<ino_t>(inode);
-  map.path.assign(cursor, end);
+  map.inode = inode;
+  path = std::string_view(cursor, static_cast<size_t>(end - cursor));
   return true;
 }
 } // namespace
 
-std::vector<MapInfo> MapInfo::Scan(int *error) noexcept {
-  if (error != nullptr)
-    *error = 0;
-  std::vector<MapInfo> maps;
-  std::unique_ptr<FILE, decltype(&fclose)> stream(
-      fopen("/proc/self/maps", "re"), fclose);
-  if (!stream) {
-    if (error != nullptr)
-      *error = errno;
-    return maps;
-  }
+MapList MapInfo::Scan(int *error) noexcept {
+  constexpr int kMaxAttempts = 4;
+  MapList maps;
   char *line = nullptr;
   size_t capacity = 0;
-  bool valid = true;
-  try {
-    ssize_t length = 0;
-    while ((length = getline(&line, &capacity, stream.get())) >= 0) {
-      MapInfo map;
-      if (!parse(line, static_cast<size_t>(length), map) ||
-          (!maps.empty() && map.start < maps.back().end)) {
-        if (error != nullptr)
-          *error = EINVAL;
-        valid = false;
+  int failure = 0;
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    maps.clear();
+    errno = 0;
+    std::unique_ptr<FILE, int (*)(FILE *)> stream(
+        fopen("/proc/self/maps", "re"), fclose);
+    if (!stream) {
+      failure = errno != 0 ? errno : EIO;
+      break;
+    }
+    failure = 0;
+    bool retry = false;
+    for (;;) {
+      errno = 0;
+      const ssize_t length = getline(&line, &capacity, stream.get());
+      const int read_error = errno;
+      const bool failed = ferror(stream.get()) != 0;
+      if (failed || length < 0) {
+        if (failed || !feof(stream.get()))
+          failure = read_error != 0 ? read_error : EIO;
         break;
       }
-      maps.push_back(std::move(map));
+      MapInfo map;
+      std::string_view path;
+      if (!parse(line, static_cast<size_t>(length), map, path)) {
+        failure = EINVAL;
+        break;
+      }
+      if (!maps.empty() && map.start < maps.back().end) {
+        // Concurrent VMA changes can make seq_file restart out of order.
+        failure = EINVAL;
+        retry = true;
+        break;
+      }
+      if (!map.path.try_assign(path) || !maps.try_push_back(std::move(map))) {
+        failure = ENOMEM;
+        break;
+      }
     }
-  } catch (const std::bad_alloc &) {
-    if (error != nullptr)
-      *error = ENOMEM;
-    valid = false;
-  } catch (...) {
-    if (error != nullptr)
-      *error = EINVAL;
-    valid = false;
-  }
-  if (ferror(stream.get()) != 0 || !feof(stream.get())) {
-    if (error != nullptr && *error == 0)
-      *error = errno != 0 ? errno : EIO;
-    valid = false;
+    if (!retry || attempt + 1 >= kMaxAttempts)
+      break;
   }
   free(line);
-  if (!valid)
-    maps.clear();
+  if (error != nullptr)
+    *error = failure;
+  if (failure != 0)
+    return {};
   return maps;
 }
 

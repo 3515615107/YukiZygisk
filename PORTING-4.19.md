@@ -12,9 +12,10 @@ LKM, starts the authenticated daemon, and injects the installed Zygisk modules
 - Kernel features: LLVM LTO + `CONFIG_CFI_CLANG`, `CONFIG_KALLSYMS_ALL=y`,
   legacy SELinux (`selinux_state.ss`, `policy_rwlock`).
 - Userspace: LineageOS Android 17/API 37, KernelSU 4.2.0-rc3 + SUSFS.
-- KMI ID `9`, label **`android17-4.19`**. The label was previously
-  `android12-4.19`; it is only a build/installer selector for this custom
-  4.19 target, not the Android userspace version.
+- KMI ID `10`, label **`android17-4.19`**. The label is only a
+  build/installer selector for this custom 4.19 target, not the Android
+  userspace version. Upstream uses IDs 8 and 9 for `android17-6.18-kg5` and
+  `android17-6.18-kg6`, so the 4.19 target is appended after them.
 
 ## Porting notes
 
@@ -52,14 +53,16 @@ in this tree:
    `file_mprotect` and `bprm_committed_creds` hook patches. The hooks are
    required for exec-time injection.
 
-5. **`policy-boot` on Android's `/dev`**: `/dev` is mode 0777 on this ROM. The
-   fixed-policy writer rejected any group/other-writable parent directory and
-   failed with `EPERM`. It now allows the `/dev` parent specifically; the
-   kernel still verifies the policy file's root ownership, mode, and size.
+5. **Fixed-policy storage**: upstream now stores the policy boot record in a
+   root-only directory under `/data/adb/yukizygisk/policy` and binds it to the
+   current boot ID, instead of writing to `/dev`. The earlier `/dev` parent
+   exception is therefore no longer needed; both kernel and userspace use the
+   upstream location and record format.
 
-6. **KMI label rename**: `android12-4.19` → `android17-4.19` in `tools/viola.py`,
-   `shared/viola/viola.c`, `build.sh`, `module/common.sh`, and package names.
-   The KMI ID remains `9`.
+6. **KMI label and ID**: `android17-4.19` is appended after the upstream
+   `android17-6.18-kg5` (ID 8) and `android17-6.18-kg6` (ID 9) targets, so its
+   KMI ID is now `10`. Keep `build.sh`, `tools/viola.py`,
+   `shared/viola/viola.c`, `module/common.sh`, and package names in sync.
 
 7. **Debug controls**: `init_stage_mask`, `debug_minimal`, and the `skip_*`
    module parameters were added while isolating the boot failure. Their
@@ -73,7 +76,10 @@ The environment used for the final package:
 export VIOLA_PYTHON=/root/yukizygisk-venv/bin/python
 export ANDROID_NDK=/root/android-ndk-r30
 export GNUPGHOME=/root/yukizygisk-gnupg
-DEV_KEY=84E1EBF1E149698054523683E459F2EAB6D3835E
+# Upstream Viola now requires ECDSA P-521 + SHA512 certificates. Regenerate
+# the development primary/signing subkey pair; the old Ed25519 key and
+# dev-public.asc are rejected by tools/viola.py.
+DEV_KEY=<P-521 signing subkey fingerprint>
 DEV_PUB=/root/YukiZygisk/dev-public.asc
 ```
 
@@ -93,7 +99,7 @@ export PATH=/root/clang-r596125/bin:$PATH
 make -C /root/android_kernel_oneplus_sm8250 \
   O=/root/android_kernel_oneplus_sm8250/out \
   M=/root/YukiZygisk/kernel ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-  CROSS_COMPILE=aarch64-linux-gnu- VIOLA_KMI_ID=9 modules
+  CROSS_COMPILE=aarch64-linux-gnu- VIOLA_KMI_ID=10 modules
 
 mkdir -p build/out/lkm
 cp kernel/yukizygisk.ko build/out/lkm/android17-4.19_yukizygisk.ko
@@ -134,15 +140,18 @@ The device lacks `/system_ext/bin/tango_translator`, so the optional Tango
 32-bit translator hook logs `unavailable err=-14`. Normal arm64 and arm32
 Zygisk injection works without it.
 
-## Artifacts
+## Historical port artifacts
+
+Before merging the current upstream branch, the original v0.5.0 port produced:
 
 - Package: `build/out/YukiZygisk-v0.5.0-10001-dev-android17-4.19-arm64-v8a.zip`
   (SHA-256 `2af433d31ac582ac7dc33c644a04366b6a87cd618f88707b614dcbaa0bbb90ef`).
 - Staged LKM: `build/out/lkm/android17-4.19_yukizygisk.ko`
   (SHA-256 `bbcb35c6edf823cc9b6f18f2afd600211edbc7acc8380e4060458df481ebac40`).
-- Port patch: `/root/yukizygisk-4.19-port.patch`.
-- Dev public certificate: `dev-public.asc` (dev-signed package; not for public
-  distribution).
+
+Those binaries use KMI ID 9 and the old Viola protocol, so they are not
+compatible with the merged upstream tree. Rebuild and re-sign after changing
+the target to KMI ID 10 and regenerating the P-521 development certificate.
 
 ## Recovery
 

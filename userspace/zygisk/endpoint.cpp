@@ -79,15 +79,21 @@ bool Mapping::map(int fd, uint32_t abi) {
   const int flags = fcntl(fd, F_GETFL);
   if (flags < 0 || fstat(fd, &status) != 0)
     return false;
-  const auto page_size = static_cast<size_t>(getpagesize());
+  constexpr size_t kMinEndpointSize = 4096;
+  constexpr size_t kMaxEndpointSize = 65536;
   if ((flags & O_ACCMODE) != O_RDONLY || !S_ISREG(status.st_mode) ||
-      status.st_size != static_cast<off_t>(page_size))
+      status.st_size < static_cast<off_t>(kMinEndpointSize) ||
+      status.st_size > static_cast<off_t>(kMaxEndpointSize))
     return fail(EPROTO);
-  void *page = mmap(nullptr, page_size, PROT_READ, MAP_SHARED, fd, 0);
+  const auto map_size = static_cast<size_t>(status.st_size);
+  if ((map_size & (map_size - 1)) != 0 ||
+      map_size < YZ_CHILD_SNAPSHOT_OFFSET + sizeof(yz_child_snapshot))
+    return fail(EPROTO);
+  void *page = mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, 0);
   if (page == MAP_FAILED)
     return false;
   page_ = static_cast<const yz_endpoint_state *>(page);
-  length_ = page_size;
+  length_ = map_size;
   abi_ = abi;
   yz_endpoint_state state{};
   // These fields are immutable, even while a new endpoint is being published.
@@ -131,6 +137,109 @@ bool Mapping::read(yz_endpoint_state &state) const {
     return valid(state, abi_);
   }
   return fail(EAGAIN);
+}
+
+bool Mapping::read_snapshot(yz_child_snapshot &snapshot,
+                            uintptr_t *out_page_addr) const {
+  snapshot = {};
+  if (out_page_addr != nullptr)
+    *out_page_addr = 0;
+  if (!page_)
+    return fail(ENOTCONN);
+  if (length_ < YZ_CHILD_SNAPSHOT_OFFSET + sizeof(yz_child_snapshot))
+    return fail(EPROTO);
+  const auto *snap_ptr = reinterpret_cast<const yz_child_snapshot *>(
+      reinterpret_cast<const uint8_t *>(page_) + YZ_CHILD_SNAPSHOT_OFFSET);
+  constexpr size_t kHeaderWords =
+      offsetof(yz_child_snapshot, entries) / sizeof(uint32_t);
+  for (unsigned attempt = 0; attempt < 3; ++attempt) {
+    const uint32_t sequence =
+        __atomic_load_n(&snap_ptr->sequence, __ATOMIC_ACQUIRE);
+    if (sequence & 1U)
+      continue;
+    const auto *source = reinterpret_cast<const uint32_t *>(snap_ptr);
+    std::array<uint32_t, kHeaderWords> header_words{};
+    for (size_t i = 1; i < kHeaderWords; ++i)
+      header_words[i] = __atomic_load_n(source + i, __ATOMIC_RELAXED);
+    header_words[0] = sequence;
+
+    yz_child_snapshot candidate{};
+    memcpy(&candidate, header_words.data(), sizeof(header_words));
+    if (candidate.version != YZ_CHILD_SNAPSHOT_VERSION ||
+        candidate.size != sizeof(yz_child_snapshot)) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&snap_ptr->sequence, __ATOMIC_RELAXED) != sequence)
+        continue;
+      return fail(EPROTONOSUPPORT);
+    }
+    if (candidate.entry_count > YZ_UID_POLICY_SNAP_MAX ||
+        candidate.prctl_reserved != 0 ||
+        (candidate.prctl_option & 0x80000000U) != 0 ||
+        ((candidate.prctl_option == 0) != (candidate.prctl_cookie == 0))) {
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&snap_ptr->sequence, __ATOMIC_RELAXED) != sequence)
+        continue;
+      return fail(EPROTO);
+    }
+
+    const size_t entry_words = static_cast<size_t>(candidate.entry_count) *
+                               (sizeof(yz_uid_policy_entry) / sizeof(uint32_t));
+    auto *dst_words = reinterpret_cast<uint32_t *>(candidate.entries);
+    for (size_t i = 0; i < entry_words; ++i)
+      dst_words[i] =
+          __atomic_load_n(source + kHeaderWords + i, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&snap_ptr->sequence, __ATOMIC_RELAXED) != sequence)
+      continue;
+    snapshot = candidate;
+    if (out_page_addr != nullptr)
+      *out_page_addr = reinterpret_cast<uintptr_t>(page_);
+    return true;
+  }
+  return fail(EAGAIN);
+}
+
+bool read_snapshot(yz_child_snapshot &snapshot, uintptr_t *out_page_addr) {
+  return runtime.read_snapshot(snapshot, out_page_addr);
+}
+
+size_t mapped_size() noexcept { return runtime.mapped_size(); }
+
+bool lookup_uid_flags(const yz_child_snapshot &snapshot, uint32_t uid,
+                      uint32_t *out_flags) {
+  if (out_flags == nullptr || (snapshot.flags & YZ_SNAP_F_VALID) == 0 ||
+      snapshot.entry_count > YZ_UID_POLICY_SNAP_MAX || uid == 0)
+    return false;
+
+  const uint32_t appid = uid % 100000U;
+  const bool is_manager = snapshot.manager_appid != YZ_SNAPSHOT_MANAGER_NONE &&
+                          appid >= 10000U && appid <= 19999U &&
+                          appid == snapshot.manager_appid;
+
+  const auto *begin = snapshot.entries;
+  const auto *end = snapshot.entries + snapshot.entry_count;
+  const auto *it = std::lower_bound(
+      begin, end, uid, [](const yz_uid_policy_entry &entry, uint32_t target) {
+        return entry.uid < target;
+      });
+  if (it != end && it->uid == uid) {
+    uint32_t flags = it->flags;
+    if (is_manager)
+      flags &= ~YZ_UID_POLICY_F_SHOULD_UMOUNT;
+    *out_flags = flags;
+    return true;
+  }
+
+  if ((snapshot.flags & YZ_SNAP_F_POLICY_COMPLETE) == 0)
+    return false;
+  if (is_manager) {
+    *out_flags = 0;
+    return true;
+  }
+  *out_flags = (snapshot.flags & YZ_SNAP_F_DEFAULT_UMOUNT) != 0
+                   ? YZ_UID_POLICY_F_SHOULD_UMOUNT
+                   : 0U;
+  return true;
 }
 
 bool read_packet(int fd, yz_bootstrap_packet_header &header) {

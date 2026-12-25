@@ -1,21 +1,23 @@
 #pragma once
 
 #include <link.h>
+#include <yukiconnector.hpp>
+#if !YUKICONNECTOR_HAS_LINKER
 #include <yukilinker.h>
-#include <yukiplt.hpp>
+#endif
+
+#include "checked_storage.hpp"
+#include "plt_results.hpp"
+#include <yukiplt/detail/checked_shared.hpp>
 
 #include <memory>
-#include <string>
-#include <vector>
 
 namespace yukizygisk::linker {
 
 bool initialize() noexcept;
 bool ready() noexcept;
-bool mapping_changed() noexcept;
 bool shutdown() noexcept;
-void prepare_fork() noexcept;
-void after_fork(bool child) noexcept;
+void after_fork_child_local() noexcept;
 // End Core dependency-directory access after the pre-specialize callbacks.
 void close_dependency_directories() noexcept;
 bool handoff_ready(uintptr_t base, size_t size) noexcept;
@@ -27,6 +29,12 @@ bool revoke_native() noexcept;
 struct LibraryState;
 struct LeaseState;
 
+enum class PremapOutcome : uint8_t {
+  Premapped,
+  DeferredToChild,
+  Failed,
+};
+
 // The Core retains failed operations until explicit cleanup succeeds.
 class Library {
 public:
@@ -34,17 +42,24 @@ public:
   Library(Library &&other) noexcept;
   Library(const Library &) = delete;
   Library &operator=(const Library &) = delete;
-  Library &operator=(Library &&) = delete;
+  Library &operator=(Library &&other) noexcept;
   ~Library();
 
   // Borrow both fds; the directory dup lasts through pre-specialize.
   bool open(int fd, const char *name, int directory, bool use_private,
-            bool file_backed, bool force_system_load) noexcept;
+            bool file_backed, bool force_system_load,
+            bool materialize_file_backed = false) noexcept;
+  PremapOutcome premap(int fd, const char *name, int directory,
+                       bool file_backed, bool is_fixed_context,
+                       int lazy_module_id = -1,
+                       int (*lazy_directory)(int) = nullptr) noexcept;
+  bool activate() noexcept;
   void *symbol(const char *name) const noexcept;
   bool close() noexcept;
   bool retained() const noexcept { return state_ != nullptr; }
   bool loaded() const noexcept;
   bool is_private() const noexcept;
+  bool is_premapped() const noexcept;
   const char *origin() const noexcept;
 
 private:
@@ -71,14 +86,16 @@ struct PrivateImage {
   uint64_t device = 0;
   uint64_t inode = 0;
   yukiplt::NamedImage named;
-  std::vector<ElfW(Phdr)> headers;
+  CheckedVector<ElfW(Phdr)> headers;
   LeaseState *lease = nullptr;
   ~PrivateImage();
 };
-std::shared_ptr<PrivateImage> private_image(const void *address);
-std::shared_ptr<PrivateImage> private_image(dev_t device, ino_t inode,
-                                            bool *ambiguous = nullptr);
-std::vector<std::shared_ptr<PrivateImage>> private_images();
+using PrivateImagePtr = yukiplt::detail::CheckedShared<PrivateImage>;
+using PrivateImages = CheckedVector<PrivateImagePtr>;
+yukiplt::Result<PrivateImagePtr> private_image(const void *address);
+yukiplt::Result<PrivateImagePtr> private_image(dev_t device, uint64_t inode,
+                                               bool *ambiguous = nullptr);
+yukiplt::Result<PrivateImages> private_images();
 yukiplt::HookResult hook_batch(yukiplt::MapsCache &cache,
                                const yukiplt::NamedImage &image,
                                const yukiplt::HookRequest *requests,

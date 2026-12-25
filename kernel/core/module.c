@@ -132,6 +132,7 @@ static void yukizygisk_deactivate_locked(bool skip_bootstrap)
 		yz_stage_events_active = false;
 	}
 	if (yz_stage_lsm_active) {
+		yz_host_mount_exit();
 		yz_host_lsm_exit();
 		yz_stage_lsm_active = false;
 	}
@@ -227,6 +228,8 @@ static noinline int __init yukizygisk_init(void)
 		yz_host_lsm_init();
 		yz_stage_lsm_active = true;
 		pr_info("yukizygisk: init step lsm done\n");
+		(void)yz_host_mount_init();
+		yz_endpoint_refresh_policy();
 	} else {
 		pr_info("yukizygisk: init step lsm skipped (debug)\n");
 	}

@@ -24,12 +24,15 @@ fi
 
 ABI="arm64-v8a"
 KMI="$(cat "$PROJECT_ROOT/.ddk-version" 2>/dev/null || echo android16-6.12)"
+DDK_RELEASE="${DDK_RELEASE:-${YZ_DDK_RELEASE:-20261202}}"
 ANDROID_PLATFORM="android-31"
 ANDROID_NDK="${ANDROID_NDK:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 SKIP_KERNEL=false
 SKIP_DAEMON=false
 SKIP_CTL=false
 SKIP_PAYLOADS=false
+SKIP_WEBUI=false
+USERSPACE_ABI="all"
 KEEP_BUILD=false
 STRIP_ANDROID=true
 VERBOSE=false
@@ -47,7 +50,8 @@ KMI_TARGETS=(
 	android14-6.1
 	android15-6.6
 	android16-6.12
-	android17-6.18
+	android17-6.18-kg5
+	android17-6.18-kg6
 	android17-4.19
 )
 
@@ -56,9 +60,9 @@ usage() {
 YukiZygisk local build and module packager.
 
 Usage:
-  ./build.sh [prepare|viola|package|kernel|daemon|ctl|payloads|webui|clean] [options]
+  ./build.sh [prepare|viola|package|kernel|daemon|ctl|payloads|userspace|webui|clean] [options]
 
-WebUI packaging requires Node.js 24 and npm (also available as ./build.sh webui).
+WebUI packaging requires Node.js 24 and pnpm (also available as ./build.sh webui).
 
 Options:
   -k, --kmi KMI              Build/package one DDK target (default: .ddk-version)
@@ -71,6 +75,8 @@ Options:
       --skip-daemon          Reuse build/out/zygiskd64 and zygiskd32
       --skip-ctl             Reuse build/out/yzctl
       --skip-payloads        Reuse dual-ABI build/out/lib*.so payloads
+      --skip-webui           Reuse build/webui/index.html
+      --userspace-abi ABI    Target ABI for userspace (all, arm64-v8a, armeabi-v7a)
       --keep-build           Keep intermediate build directories
       --no-strip             Keep debug info in Android artifacts
       --viola-profile PROFILE official or dev (default: official)
@@ -135,6 +141,14 @@ while [[ $# -gt 0 ]]; do
 		SKIP_PAYLOADS=true
 		shift
 		;;
+	--skip-webui)
+		SKIP_WEBUI=true
+		shift
+		;;
+	--userspace-abi)
+		USERSPACE_ABI="$2"
+		shift 2
+		;;
 	--keep-build)
 		KEEP_BUILD=true
 		shift
@@ -158,6 +172,12 @@ while [[ $# -gt 0 ]]; do
 		;;
 	esac
 done
+
+# Keep stdin available for DDK's first-run image source prompt.
+SELECTED_KMIS=("$KMI")
+if [[ "$ALL_KMIS" == true ]]; then
+	SELECTED_KMIS=("${KMI_TARGETS[@]}")
+fi
 
 info() {
 	printf '>>> %s\n' "$*"
@@ -236,8 +256,21 @@ check_common_deps() {
 	need_cmd ninja
 }
 
-check_kernel_deps() {
-	need_cmd ddk
+configure_ddk_targets() {
+	local mode_file="$HOME/.ddk/mode"
+	# DDK chooses its mode on first use, before we can select the target name.
+	if [[ ! -f "$mode_file" && -d "${DDK_ROOT:-/opt/ddk}" ]]; then
+		ddk list
+	fi
+	DDK_TARGET_SUFFIX="-$DDK_RELEASE"
+	if [[ -f "$mode_file" && "$(<"$mode_file")" == local ]]; then
+		DDK_TARGET_SUFFIX=""
+	fi
+}
+
+clean_kernel() {
+	ddk clean --target "$1$DDK_TARGET_SUFFIX" >/dev/null ||
+		info "Could not clean DDK target $1$DDK_TARGET_SUFFIX"
 }
 
 check_package_deps() {
@@ -274,18 +307,15 @@ stamp_module_prop() {
 	fi
 }
 
-kernel_targets() {
-	if [[ "$ALL_KMIS" == true ]]; then
-		printf '%s\n' "${KMI_TARGETS[@]}"
-	else
-		printf '%s\n' "$KMI"
-	fi
-}
-
-validate_kmi() {
-	local target="$1"
-	[[ "$target" =~ ^android[0-9]+-[0-9]+\.[0-9]+$ ]] ||
-		die "invalid KMI target: $target"
+kmi_id_for_target() {
+	local index
+	for index in "${!KMI_TARGETS[@]}"; do
+		if [[ "${KMI_TARGETS[$index]}" == "$1" ]]; then
+			echo "$((index + 1))"
+			return
+		fi
+	done
+	die "unsupported KMI: $1"
 }
 
 validate_android_platform() {
@@ -308,33 +338,27 @@ lkm_output_path() {
 
 check_staged_kernels() {
 	local target output
-	while IFS= read -r target; do
-		validate_kmi "$target"
+	for target in "${SELECTED_KMIS[@]}"; do
+		kmi_id_for_target "$target" >/dev/null
 		output="$(lkm_output_path "$target")"
 		[[ -f "$output" ]] || die "missing staged kernel module: $output"
-	done < <(kernel_targets)
+	done
 }
 
 build_one_kernel() {
 	local target="$1"
-	local output
-	validate_kmi "$target"
+	local output kmi_id
+	kmi_id="$(kmi_id_for_target "$target")"
 	output="$(lkm_output_path "$target")"
 
-	info "Build yukizygisk.ko with DDK ($target)"
-	local kmi_id=0 index
-	for index in "${!KMI_TARGETS[@]}"; do
-		[[ "${KMI_TARGETS[$index]}" != "$target" ]] || kmi_id=$((index + 1))
-	done
-	((kmi_id > 0)) || die "unsupported KMI: $target"
+	info "Build yukizygisk.ko with DDK ($target$DDK_TARGET_SUFFIX)"
+	local make_args=(VIOLA_KMI_ID="$kmi_id")
 	case "$target" in
-	android15-6.6 | android16-6.12 | android17-6.18)
-		ddk build --target "$target" -- W=1 VIOLA_KMI_ID="$kmi_id"
-		;;
-	*)
-		ddk build --target "$target" -- VIOLA_KMI_ID="$kmi_id"
+	android15-6.6 | android16-6.12 | android17-6.18-kg[56])
+		make_args+=(W=1)
 		;;
 	esac
+	ddk build --target "$target$DDK_TARGET_SUFFIX" -- "${make_args[@]}"
 	[[ -f "$PROJECT_ROOT/kernel/yukizygisk.ko" ]] ||
 		die "DDK build completed but kernel/yukizygisk.ko is missing"
 
@@ -351,19 +375,20 @@ build_kernel() {
 		return
 	fi
 
-	check_kernel_deps
+	need_cmd ddk
+	configure_ddk_targets
 	local target
 	if [[ "$ALL_KMIS" == true ]]; then
-		while IFS= read -r target; do
+		for target in "${SELECTED_KMIS[@]}"; do
 			rm -f "$(lkm_output_path "$target")"
-		done < <(kernel_targets)
+		done
 	fi
-	while IFS= read -r target; do
+	for target in "${SELECTED_KMIS[@]}"; do
 		build_one_kernel "$target"
 		if [[ "$ALL_KMIS" == true ]]; then
-			ddk clean --target "$target" >/dev/null 2>&1 || true
+			clean_kernel "$target"
 		fi
-	done < <(kernel_targets)
+	done
 }
 
 build_daemon() {
@@ -394,7 +419,11 @@ build_daemon() {
 			-DANDROID_PLATFORM="$ANDROID_PLATFORM"
 			-DCMAKE_BUILD_TYPE=Release
 			-DVIOLA_BUILD_DIR="$VIOLA_CONTEXT"
+			-DYZ_BUILD_VIOLA=OFF
 		)
+		if [[ "$target_abi" == armeabi-v7a ]]; then
+			cmake_args+=(-DYZ_BUILD_YZCTL=OFF)
+		fi
 		if [[ "$VERBOSE" == true ]]; then
 			cmake_args+=("--log-level=VERBOSE")
 		fi
@@ -444,7 +473,11 @@ build_payloads() {
 			-DANDROID_PLATFORM="$ANDROID_PLATFORM"
 			-DCMAKE_BUILD_TYPE=Release
 			-DVIOLA_BUILD_DIR="$VIOLA_CONTEXT"
+			-DYZ_BUILD_VIOLA=OFF
 		)
+		if [[ "$target_abi" == armeabi-v7a ]]; then
+			cmake_args+=(-DYZ_BUILD_YZCTL=OFF)
+		fi
 		if [[ "$VERBOSE" == true ]]; then
 			cmake_args+=("--log-level=VERBOSE")
 		fi
@@ -486,6 +519,7 @@ build_ctl() {
 		-DANDROID_PLATFORM="$ANDROID_PLATFORM"
 		-DCMAKE_BUILD_TYPE=Release
 		-DVIOLA_BUILD_DIR="$VIOLA_CONTEXT"
+		-DYZ_BUILD_VIOLA=OFF
 	)
 	if [[ "$VERBOSE" == true ]]; then
 		cmake_args+=("--log-level=VERBOSE")
@@ -498,6 +532,88 @@ build_ctl() {
 	cp "$bin" "$OUT_DIR/yzctl"
 	strip_android_file --strip-all "$OUT_DIR/yzctl"
 	chmod 0755 "$OUT_DIR/yzctl"
+}
+
+build_userspace() {
+	local abis=()
+	case "$USERSPACE_ABI" in
+	all)
+		abis=(arm64-v8a armeabi-v7a)
+		;;
+	arm64-v8a | armeabi-v7a)
+		abis=("$USERSPACE_ABI")
+		;;
+	*)
+		die "invalid --userspace-abi: $USERSPACE_ABI (expected all, arm64-v8a, or armeabi-v7a)"
+		;;
+	esac
+
+	rm -f "$OUT_DIR/libzygisk.so" "$OUT_DIR/libyukilinker.so" \
+		"$OUT_DIR/libyukilinker32.so" "$OUT_DIR/libyukilinker64.so" \
+		"$OUT_DIR/libyukizncore.so"
+
+	check_common_deps
+	find_ndk
+	[[ -f "$ANDROID_NDK/build/cmake/android.toolchain.cmake" ]] ||
+		die "invalid Android NDK: $ANDROID_NDK"
+
+	mkdir -p "$OUT_DIR"
+	local target_abi suffix daemon_bin subdir src lib bin
+	local targets=()
+	for target_abi in "${abis[@]}"; do
+		if [[ "$target_abi" == armeabi-v7a ]]; then
+			suffix="32"
+			daemon_bin="zygiskd32"
+			targets=(zygiskd32 zygisk yukilinker_bootstrap yukizncore)
+		else
+			suffix="64"
+			daemon_bin="zygiskd64"
+			targets=(zygiskd64 yzctl zygisk yukilinker_bootstrap yukizncore)
+		fi
+		subdir="$BUILD_DIR/$target_abi"
+		local cmake_args=(
+			-S "$PROJECT_ROOT"
+			-B "$subdir"
+			-G Ninja
+			-DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake"
+			-DANDROID_ABI="$target_abi"
+			-DANDROID_PLATFORM="$ANDROID_PLATFORM"
+			-DCMAKE_BUILD_TYPE=Release
+			-DVIOLA_BUILD_DIR="$VIOLA_CONTEXT"
+			-DYZ_BUILD_VIOLA=OFF
+		)
+		if [[ "$target_abi" == armeabi-v7a ]]; then
+			cmake_args+=(-DYZ_BUILD_YZCTL=OFF)
+		fi
+		if [[ "$VERBOSE" == true ]]; then
+			cmake_args+=("--log-level=VERBOSE")
+		fi
+		info "Build userspace ($target_abi, $ANDROID_PLATFORM)"
+		cmake "${cmake_args[@]}"
+		cmake --build "$subdir" --target "${targets[@]}"
+
+		bin="$subdir/userspace/zygisk/daemon/$daemon_bin"
+		[[ -f "$bin" ]] || die "$daemon_bin missing: $bin"
+		cp "$bin" "$OUT_DIR/$daemon_bin"
+		strip_android_file --strip-all "$OUT_DIR/$daemon_bin"
+		chmod 0755 "$OUT_DIR/$daemon_bin"
+
+		if [[ "$target_abi" == arm64-v8a ]]; then
+			bin="$subdir/userspace/yzctl/yzctl"
+			[[ -f "$bin" ]] || die "yzctl missing: $bin"
+			cp "$bin" "$OUT_DIR/yzctl"
+			strip_android_file --strip-all "$OUT_DIR/yzctl"
+			chmod 0755 "$OUT_DIR/yzctl"
+		fi
+
+		for lib in libzygisk libyloader libyukizncore; do
+			src="$subdir/userspace/zygisk/core/$lib$suffix.so"
+			[[ -f "$src" ]] || die "runtime payload output missing: $src"
+			cp "$src" "$OUT_DIR/$lib$suffix.so"
+			strip_android_file --strip-all "$OUT_DIR/$lib$suffix.so"
+			chmod 0644 "$OUT_DIR/$lib$suffix.so"
+		done
+	done
 }
 
 validate_android_platform
@@ -513,7 +629,7 @@ prepare_viola() {
 	ndk_revision="$(sed -n 's/^Pkg.Revision *= *//p' "$ANDROID_NDK/source.properties" | tr -d '\r')"
 	local strip_mode=1
 	[[ "$STRIP_ANDROID" == true ]] || strip_mode=0
-	local config="api=${ANDROID_PLATFORM#android-};ndk=$ndk_revision;strip=$strip_mode;ddk=${DDK_RELEASE:-${YZ_DDK_RELEASE:-20260828}}"
+	local config="api=${ANDROID_PLATFORM#android-};ndk=$ndk_revision;strip=$strip_mode;ddk=$DDK_RELEASE"
 	local args=(prepare --out "$VIOLA_CONTEXT" --profile "$VIOLA_PROFILE"
 		--version-code "$VERSION_CODE" --build-config "$config")
 	[[ -z "${VIOLA_KEY:-}" ]] || args+=(--key "$VIOLA_KEY")
@@ -546,11 +662,13 @@ build_host_verifier() {
 	local compiler="${HOST_CC:-cc}"
 	need_cmd "$compiler"
 	mkdir -p "$OUT_DIR"
-	"$compiler" -std=c11 -O2 -I"$PROJECT_ROOT/shared/viola" -I"$VIOLA_CONTEXT" \
+	"$compiler" -std=c11 -O2 \
+		-I"$PROJECT_ROOT/shared/viola" \
+		-I"$PROJECT_ROOT/shared/viola/vendor/libecc/include" \
+		-I"$VIOLA_CONTEXT" \
 		"$PROJECT_ROOT/userspace/viola/host_verify.c" \
 		"$PROJECT_ROOT/shared/viola/viola.c" \
-		"$PROJECT_ROOT/shared/viola/vendor/monocypher.c" \
-		"$PROJECT_ROOT/shared/viola/vendor/monocypher-ed25519.c" \
+		"$PROJECT_ROOT/shared/viola/viola_libecc.c" \
 		-o "$OUT_DIR/viola-host"
 }
 
@@ -577,13 +695,18 @@ stage_payloads() {
 }
 
 build_webui() {
-	need_cmd node
-	need_cmd npm
-	info "Bundle module WebUI"
+	if [[ "$SKIP_WEBUI" == true ]]; then
+		[[ -f "$WEBUI_DIR/index.html" ]] ||
+			die "--skip-webui requested but build/webui/index.html is missing"
+		info "Skip WebUI build"
+		return
+	fi
+	need_cmd pnpm
+	info "Build module WebUI"
 	(
-		cd "$PROJECT_ROOT/tools/webui"
-		npm ci --include=dev --no-audit --no-fund
-		npm run bundle
+		cd "$PROJECT_ROOT/webui"
+		pnpm install --frozen-lockfile
+		pnpm build
 	)
 }
 
@@ -606,10 +729,10 @@ package_module() {
 	stamp_module_prop
 	mkdir -p "$PACKAGE_DIR/lkm"
 	local target source
-	while IFS= read -r target; do
+	for target in "${SELECTED_KMIS[@]}"; do
 		source="$(lkm_output_path "$target")"
 		cp "$source" "$PACKAGE_DIR/lkm/${target}_yukizygisk.ko"
-	done < <(kernel_targets)
+	done
 	mkdir -p "$PACKAGE_DIR/bin" "$PACKAGE_DIR/lib64" "$PACKAGE_DIR/lib"
 	cp "$OUT_DIR/viola" "$PACKAGE_DIR/bin/viola"
 	cp "$OUT_DIR/zygiskd64" "$PACKAGE_DIR/bin/zygiskd64"
@@ -659,9 +782,12 @@ package_module() {
 clean() {
 	rm -rf "$BUILD_DIR"
 	local target
-	while IFS= read -r target; do
-		ddk clean --target "$target" >/dev/null 2>&1 || true
-	done < <(kernel_targets)
+	if command -v ddk >/dev/null 2>&1; then
+		configure_ddk_targets
+		for target in "${SELECTED_KMIS[@]}"; do
+			clean_kernel "$target"
+		done
+	fi
 	info "Cleaned"
 }
 
@@ -690,6 +816,10 @@ payloads)
 	prepare_viola
 	build_payloads
 	;;
+userspace)
+	prepare_viola
+	build_userspace
+	;;
 package)
 	build_webui
 	prepare_viola
@@ -701,8 +831,8 @@ package)
 	package_module
 	if [[ "$KEEP_BUILD" != true ]]; then
 		rm -rf "${BUILD_DIR:?}/$ABI" "${PACKAGE_DIR:?}"
-		if [[ "$ALL_KMIS" != true ]]; then
-			ddk clean --target "$KMI" >/dev/null 2>&1 || true
+		if [[ "$ALL_KMIS" != true && "$SKIP_KERNEL" != true ]]; then
+			clean_kernel "$KMI"
 		fi
 	fi
 	;;

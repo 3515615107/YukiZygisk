@@ -49,10 +49,12 @@ const struct cred *yz_host_override_creds(void);
 void yz_host_revert_creds(const struct cred *old_cred);
 
 bool yz_host_is_zygote(const struct cred *cred);
+bool yz_host_is_zygote_next(const struct cred *cred);
 void yz_host_get_root_status(struct yz_host_root_status *status);
 bool yz_host_policy_uses_fallback(void);
 bool yz_host_policy_cache_ready(void);
 int yz_host_uid_should_umount(uid_t uid, bool *should_umount);
+bool yz_host_uid_is_manager(uid_t uid, bool *is_manager);
 int yz_host_install_policy_cache(struct file *file);
 int yz_host_prepare_runtime_policy(void);
 
@@ -72,6 +74,8 @@ int yz_host_umount_pid(pid_t pid);
 int yz_host_set_clean_mnt_ns(u8 abi, u32 generation, struct file *file);
 int yz_host_install_clean_mnt_ns(u8 abi, pid_t pid, u32 generation,
 				 u64 user_status_ptr);
+void yz_host_mount_release_task(struct task_struct *task);
+int yz_host_mount_init(void);
 void yz_host_mount_exit(void);
 
 #endif /* _YUKIZYGISK_HOST_H */

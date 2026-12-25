@@ -3,6 +3,7 @@
 #include "uapi/yukizygisk.h"
 #include <android/dlext.h>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,7 +19,7 @@
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <yukilinker.h>
+#include <yukiconnector.h>
 #if defined(__aarch64__)
 #include "kernel/feature/native_blob64.h"
 #define NATIVE_RESOLVER yz_native_resolver64
@@ -53,6 +54,17 @@ bool mapping_present(int fd) {
   assert(fclose(maps) == 0 && complete);
   return present;
 }
+int loader_memfd(const char *path) {
+  const int source = open(path, O_RDONLY | O_CLOEXEC);
+  const int backing = memfd_create("libyloader-fixture", MFD_CLOEXEC);
+  assert(source >= 0 && backing >= 0);
+  char buffer[4096];
+  ssize_t bytes;
+  while ((bytes = read(source, buffer, sizeof(buffer))) > 0)
+    assert(write(backing, buffer, static_cast<size_t>(bytes)) == bytes);
+  assert(bytes == 0 && close(source) == 0);
+  return backing;
+}
 void native_bootstrap(const char *loader_path, int fd, int packet_fd,
                       unsigned fault = 0,
                       void (*invoke)(void (*)(void *), void *) = nullptr) {
@@ -75,7 +87,9 @@ void native_bootstrap(const char *loader_path, int fd, int packet_fd,
   auto *data = reinterpret_cast<yz_native_stub *>(launch + YZ_NATIVE_STUB_DATA);
   data->magic = YZ_NATIVE_STUB_MAGIC;
   data->version = YZ_NATIVE_STUB_VERSION;
+  uintptr_t fake_at_entry_slot = reinterpret_cast<uintptr_t>(launch);
   data->entry = reinterpret_cast<uintptr_t>(native_test_resume);
+  data->entry_slot = reinterpret_cast<uintptr_t>(&fake_at_entry_slot);
   data->linker = getauxval(AT_BASE);
   if (fault == 1)
     data->linker = reinterpret_cast<uintptr_t>(parser);
@@ -93,7 +107,7 @@ void native_bootstrap(const char *loader_path, int fd, int packet_fd,
   data->report_fd = memfd_create("bootstrap-result", MFD_CLOEXEC);
   const int report = dup(data->report_fd);
   assert(report >= 0);
-  data->loader_fd = open(loader_path, O_RDONLY | O_CLOEXEC);
+  data->loader_fd = loader_memfd(loader_path);
   if (fault == 6) {
     assert(close(data->loader_fd) == 0);
     data->loader_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -137,6 +151,7 @@ void native_bootstrap(const char *loader_path, int fd, int packet_fd,
                        : fault == 9               ? 8
                        : fault == 7 || fault == 8 ? data->completion.error
                                                   : 0;
+  assert(fake_at_entry_slot == data->entry);
   assert(data->status == expected && resumed == 1 && !data->resolver &&
          !data->resolver_size);
   if (fault == 7 || fault == 8)
@@ -211,6 +226,202 @@ struct HostThread {
 int loader_visit(dl_phdr_info *info, size_t, void *) {
   return info->dlpi_name && strstr(info->dlpi_name, "libyloader") ? 1 : 0;
 }
+void read_linker_counters(unsigned long long &adds, unsigned long long &subs) {
+  struct State {
+    unsigned long long adds = 0;
+    unsigned long long subs = 0;
+    bool seen = false;
+  } state{};
+  dl_iterate_phdr(
+      [](dl_phdr_info *info, size_t size, void *opaque) -> int {
+        if (size < sizeof(dl_phdr_info))
+          return 0;
+        auto &out = *static_cast<State *>(opaque);
+        out.adds = info->dlpi_adds;
+        out.subs = info->dlpi_subs;
+        out.seen = true;
+        return 1;
+      },
+      &state);
+  assert(state.seen);
+  adds = state.adds;
+  subs = state.subs;
+}
+void find_loader_range(uintptr_t &start, uintptr_t &end) {
+  struct State {
+    size_t page = 0;
+    uintptr_t low = UINTPTR_MAX;
+    uintptr_t high = 0;
+    bool found = false;
+  } state{static_cast<size_t>(getpagesize())};
+  dl_iterate_phdr(
+      [](dl_phdr_info *info, size_t, void *opaque) -> int {
+        if (!info || !info->dlpi_name || !strstr(info->dlpi_name, "libyloader"))
+          return 0;
+        auto &out = *static_cast<State *>(opaque);
+        const uintptr_t mask = out.page - 1;
+        for (size_t i = 0; i < info->dlpi_phnum; ++i) {
+          const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+          if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
+            continue;
+          const uintptr_t seg_start =
+              static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+          const uintptr_t seg_end = seg_start + ph.p_memsz;
+          const uintptr_t aligned_start = seg_start & ~mask;
+          const uintptr_t aligned_end = (seg_end + mask) & ~mask;
+          if (aligned_start < out.low)
+            out.low = aligned_start;
+          if (aligned_end > out.high)
+            out.high = aligned_end;
+          out.found = true;
+        }
+        return 1;
+      },
+      &state);
+  assert(state.found && state.high > state.low);
+  start = state.low;
+  end = state.high;
+}
+bool has_readable_zero_cfi_shadow(uintptr_t range_start, uintptr_t range_end) {
+  if (range_start == 0 || range_end <= range_start)
+    return false;
+  FILE *maps = fopen("/proc/self/maps", "re");
+  assert(maps != nullptr);
+  uintptr_t cfi_base = 0;
+  uintptr_t cfi_end = 0;
+  struct Span {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+  };
+  Span readable[64]{};
+  size_t readable_count = 0;
+  char line[4096];
+  while (fgets(line, sizeof(line), maps)) {
+    if (!strstr(line, "[anon:cfi shadow]"))
+      continue;
+    unsigned long long begin = 0, end = 0;
+    char perms[5] = {};
+    if (sscanf(line, "%llx-%llx %4s", &begin, &end, perms) != 3)
+      continue;
+    if (cfi_base == 0) {
+      cfi_base = static_cast<uintptr_t>(begin);
+      cfi_end = static_cast<uintptr_t>(end);
+    } else if (static_cast<uintptr_t>(begin) == cfi_end) {
+      cfi_end = static_cast<uintptr_t>(end);
+    }
+    if (perms[0] == 'r' && perms[1] == '-' && perms[2] == '-' &&
+        perms[3] == 'p') {
+      if (readable_count > 0 &&
+          readable[readable_count - 1].end == static_cast<uintptr_t>(begin)) {
+        readable[readable_count - 1].end = static_cast<uintptr_t>(end);
+      } else if (readable_count < sizeof(readable) / sizeof(readable[0])) {
+        readable[readable_count++] = {static_cast<uintptr_t>(begin),
+                                      static_cast<uintptr_t>(end)};
+      }
+    }
+  }
+  const bool complete = !ferror(maps);
+  assert(fclose(maps) == 0 && complete);
+  if (cfi_base == 0 || readable_count == 0)
+    return false;
+
+  const size_t pg = static_cast<size_t>(getpagesize());
+  const uintptr_t off_start = (range_start >> 18) << 1;
+  const uintptr_t off_end = (((range_end - 1) >> 18) << 1) + sizeof(uint16_t);
+  if (off_start >= cfi_end - cfi_base || off_end > cfi_end - cfi_base)
+    return false;
+  const uintptr_t mask = static_cast<uintptr_t>(pg) - 1;
+  const uintptr_t prot_start = (cfi_base + off_start) & ~mask;
+  const uintptr_t prot_end = (cfi_base + off_end + mask) & ~mask;
+  for (uintptr_t page = prot_start; page < prot_end; page += pg) {
+    bool is_readable = false;
+    for (size_t i = 0; i < readable_count; ++i) {
+      if (readable[i].start <= page && readable[i].end >= page + pg) {
+        is_readable = true;
+        break;
+      }
+    }
+    if (!is_readable)
+      continue;
+    const auto *words = reinterpret_cast<const uint64_t *>(page);
+    bool zero = true;
+    for (size_t i = 0; i < pg / sizeof(uint64_t); ++i) {
+      if (words[i] != 0) {
+        zero = false;
+        break;
+      }
+    }
+    if (zero)
+      return true;
+  }
+  return false;
+}
+bool has_cfi_shadow_private_dirty(uintptr_t range_start, uintptr_t range_end) {
+  if (range_start == 0 || range_end <= range_start)
+    return false;
+  FILE *smaps = fopen("/proc/self/smaps", "re");
+  assert(smaps != nullptr);
+  struct Span {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    unsigned long long private_dirty_kb = 0;
+  };
+  Span spans[64]{};
+  size_t span_count = 0;
+  uintptr_t cfi_base = 0;
+  uintptr_t cfi_end = 0;
+  bool in_cfi_shadow = false;
+  size_t active_index = 0;
+  char line[4096];
+  while (fgets(line, sizeof(line), smaps)) {
+    unsigned long long begin = 0, end = 0;
+    char perms[5] = {};
+    if (sscanf(line, "%llx-%llx %4s", &begin, &end, perms) == 3 &&
+        strchr(line, '-') != nullptr && end > begin) {
+      in_cfi_shadow = strstr(line, "[anon:cfi shadow]") != nullptr;
+      if (in_cfi_shadow) {
+        if (cfi_base == 0) {
+          cfi_base = static_cast<uintptr_t>(begin);
+          cfi_end = static_cast<uintptr_t>(end);
+        } else if (static_cast<uintptr_t>(begin) == cfi_end) {
+          cfi_end = static_cast<uintptr_t>(end);
+        }
+        if (span_count < sizeof(spans) / sizeof(spans[0])) {
+          active_index = span_count++;
+          spans[active_index] = {static_cast<uintptr_t>(begin),
+                                 static_cast<uintptr_t>(end), 0};
+        } else {
+          in_cfi_shadow = false;
+        }
+      }
+      continue;
+    }
+    if (!in_cfi_shadow)
+      continue;
+    unsigned long long kb = 0;
+    if (sscanf(line, "Private_Dirty: %llu kB", &kb) == 1)
+      spans[active_index].private_dirty_kb = kb;
+  }
+  const bool complete = !ferror(smaps);
+  assert(fclose(smaps) == 0 && complete);
+  if (cfi_base == 0 || span_count == 0)
+    return false;
+
+  const size_t pg = static_cast<size_t>(getpagesize());
+  const uintptr_t off_start = (range_start >> 18) << 1;
+  const uintptr_t off_end = (((range_end - 1) >> 18) << 1) + sizeof(uint16_t);
+  if (off_start >= cfi_end - cfi_base || off_end > cfi_end - cfi_base)
+    return false;
+  const uintptr_t mask = static_cast<uintptr_t>(pg) - 1;
+  const uintptr_t prot_start = (cfi_base + off_start) & ~mask;
+  const uintptr_t prot_end = (cfi_base + off_end + mask) & ~mask;
+  for (size_t i = 0; i < span_count; ++i) {
+    if (spans[i].end > prot_start && spans[i].start < prot_end &&
+        spans[i].private_dirty_kb != 0)
+      return true;
+  }
+  return false;
+}
 unsigned anonymous_core_count(int core_fd) {
   unsigned char expected[4096], actual[4096];
   ElfW(Ehdr) header{};
@@ -275,11 +486,13 @@ int packet(const char *module = nullptr, unsigned count = 1,
 }
 void run(const char *directory, const char *core_name, bool native,
          const char *module_name, unsigned count = 1, bool rejected = false,
-         bool tango = false, bool foreign = false, bool adapter = false) {
+         bool tango = false, bool foreign = false, bool adapter = false,
+         bool exception_only = false) {
   const bool module = module_name != nullptr;
   IntegrationControl control{};
   control.native_policy = native;
   control.adapter_only = adapter;
+  control.exception_only = exception_only;
   char pointer[32], path[4096], loader_path[4096], module_path[4096];
   void *android = dlopen("libdl_android.so", RTLD_NOW | RTLD_LOCAL);
   assert(android);
@@ -297,7 +510,20 @@ void run(const char *directory, const char *core_name, bool native,
   assert(setenv("YUKISU_INTEGRATION_CONTROL", pointer, 1) == 0);
   snprintf(loader_path, sizeof(loader_path), "%s/core/libyloader%zu.so",
            directory, sizeof(void *) * 8);
-  void *loader = native ? nullptr : dlopen(loader_path, RTLD_NOW | RTLD_LOCAL);
+  unsigned long long adds_before_loader = 0;
+  unsigned long long subs_before_loader = 0;
+  read_linker_counters(adds_before_loader, subs_before_loader);
+  void *loader = nullptr;
+  if (!native) {
+    const int backing = loader_memfd(loader_path);
+    android_dlextinfo extension{};
+    extension.flags = ANDROID_DLEXT_USE_LIBRARY_FD | ANDROID_DLEXT_FORCE_LOAD;
+    extension.library_fd = backing;
+    loader = android_dlopen_ext(sizeof(void *) == 8 ? "libyloader64.so"
+                                                    : "libyloader32.so",
+                                RTLD_NOW | RTLD_LOCAL, &extension);
+    assert(close(backing) == 0);
+  }
   if (!native && !loader)
     fprintf(stderr, "loader: %s\n", dlerror());
   assert(native || loader);
@@ -305,6 +531,10 @@ void run(const char *directory, const char *core_name, bool native,
                           : reinterpret_cast<void (*)(int, int)>(
                                 dlsym(loader, "yuki_bootstrap"));
   assert(native || bootstrap);
+  uintptr_t loader_start = 0;
+  uintptr_t loader_end = 0;
+  if (!native)
+    find_loader_range(loader_start, loader_end);
   snprintf(path, sizeof(path), "%s/%s", directory, core_name);
   const int fd = open(path, O_RDONLY | O_CLOEXEC);
   assert(fd >= 0);
@@ -360,6 +590,29 @@ void run(const char *directory, const char *core_name, bool native,
   assert(anonymous_core_count(inspection_fd) ==
          (native && (!module || rejected) ? 0U : 1U));
   close(inspection_fd);
+  {
+    unsigned long long adds_after = 0;
+    unsigned long long subs_after = 0;
+    read_linker_counters(adds_after, subs_after);
+    const bool emutls_native =
+        native && module && strcmp(module_name, "emutls") == 0;
+    if (native && rejected) {
+      // Native modules use SYSTEM dlopen; rejected loads close via dlclose
+      // while libyloader itself is still cleaned with zero net adds/subs.
+      assert(adds_after == adds_before_loader + 1 &&
+             subs_after == subs_before_loader + 1);
+    } else if (emutls_native) {
+      // module.cpp runs concurrent dlopen/dlclose tests under SYSTEM fallback.
+      assert(adds_after > adds_before_loader &&
+             subs_after > subs_before_loader);
+    } else {
+      assert(subs_after == subs_before_loader);
+      if (!native || !module)
+        assert(adds_after == adds_before_loader);
+    }
+  }
+  if (!native)
+    assert(!has_readable_zero_cfi_shadow(loader_start, loader_end));
   if (control.fork_process) {
     const pid_t child = control.fork_process();
     assert(child >= 0);
@@ -368,6 +621,8 @@ void run(const char *directory, const char *core_name, bool native,
       assert(waitpid(child, &status, 0) == child && status == 0);
       return;
     }
+    if (!native)
+      assert(!has_cfi_shadow_private_dirty(loader_start, loader_end));
   }
   if (control.exercise) {
     assert(control.exercise_exit_lifecycle &&
@@ -378,13 +633,33 @@ void run(const char *directory, const char *core_name, bool native,
     const uintptr_t bridge =
         control.caller_bridge & ~(getpagesize() - uintptr_t{1});
     unsigned char residency;
-    assert(bridge && mincore(reinterpret_cast<void *>(bridge), getpagesize(),
-                             &residency) == 0);
+    if (!exception_only)
+      assert(bridge && mincore(reinterpret_cast<void *>(bridge), getpagesize(),
+                               &residency) == 0);
+    unsigned long long adds_before_retire = 0;
+    unsigned long long subs_before_retire = 0;
+    read_linker_counters(adds_before_retire, subs_before_retire);
     assert(control.retire(nullptr) == 0);
     assert(mincore(reinterpret_cast<void *>(base), getpagesize(), &residency) ==
            -1);
-    assert(mincore(reinterpret_cast<void *>(bridge), getpagesize(),
-                   &residency) == -1);
+    if (!exception_only)
+      assert(mincore(reinterpret_cast<void *>(bridge), getpagesize(),
+                     &residency) == -1);
+    assert(dl_iterate_phdr(loader_visit, nullptr) == 0);
+    unsigned long long adds_after = 0;
+    unsigned long long subs_after = 0;
+    read_linker_counters(adds_after, subs_after);
+    assert(adds_after == adds_before_retire &&
+           subs_after == subs_before_retire);
+    if (adapter) {
+      // exercise_adapter opens and closes libintegration_emutls.so via SYSTEM.
+      assert(adds_after == adds_before_loader + 1 &&
+             subs_after == subs_before_loader + 1);
+    } else {
+      assert(adds_after == adds_before_loader &&
+             subs_after == subs_before_loader);
+    }
+    assert(!has_readable_zero_cfi_shadow(loader_start, loader_end));
     puts("PASS Core and caller-bridge unmapping with an unrelated host thread");
   }
   unrelated.finish();
@@ -393,6 +668,19 @@ void run(const char *directory, const char *core_name, bool native,
            control.native_entries == 0);
   if (module && !rejected) {
     assert(control.module_constructors == 1 && control.native_entries == 1);
+    if (strcmp(module_name, "exception") == 0) {
+      assert(control.exception_cleanups == 1 &&
+             control.exception_objects == 1 && control.module_finalizers == 0);
+      puts("PASS anonymous native Core catches SYSTEM module exception and "
+           "retains published state");
+      return;
+    }
+    if (strcmp(module_name, "emutls") == 0) {
+      assert(control.system_symbols_completed == 1);
+      puts("PASS native SYSTEM symbols, partial ELF rejection and concurrent "
+           "unload");
+      return;
+    }
     assert(control.module_probe && control.module_probe());
     if (native) {
       unsigned active = 1;
@@ -430,8 +718,11 @@ void run(const char *directory, const char *core_name, bool native,
 } // namespace
 int main(int argc, char **argv) {
   assert(argc == 2 || argc == 3);
-  const int modes = 12;
+  const char *selected = getenv("YUKIZYGISK_INTEGRATION_MODE");
+  const int modes = 15;
   for (int mode = 0; mode < modes; ++mode) {
+    if (selected && mode != atoi(selected))
+      continue;
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
@@ -439,21 +730,24 @@ int main(int argc, char **argv) {
       if (mode == 9 && sizeof(void *) != 4)
         _exit(0);
       char core[128];
-      if (mode == 0 || mode == 4 || mode == 9)
+      if (mode == 0 || mode == 4 || mode == 9 || mode == 13)
         strcpy(core, "libintegration_ordinary_core.so");
       else
         snprintf(core, sizeof(core), "lib%s%zu.so",
                  mode == 1 ? "zygisk" : "yukizncore", sizeof(void *) * 8);
-      const char *module_name = mode == 11 ? "private_ifunc"
+      const char *module_name = mode == 14   ? "emutls"
+                                : mode == 12 ? "exception"
+                                : mode == 11 ? "private_ifunc"
                                 : mode == 3 || mode == 8 || mode == 10
                                     ? "private"
                                 : mode == 5 ? "missing"
                                 : mode == 6 ? "invalid"
                                 : mode == 7 ? "null_entry"
                                             : nullptr;
-      run(argv[1], core, mode != 0 && mode != 1 && mode != 4 && mode != 9,
+      run(argv[1], core,
+          mode != 0 && mode != 1 && mode != 4 && mode != 9 && mode != 13,
           module_name, mode == 8 ? 2 : 1, mode >= 5 && mode <= 7, mode == 9,
-          mode == 10, mode == 0);
+          mode == 10, mode == 0, mode == 13);
       fflush(stdout);
       _exit(0);
     }
@@ -463,7 +757,8 @@ int main(int argc, char **argv) {
       fprintf(stderr, "mode=%d status=%d\n", mode, status);
     assert(status == 0);
   }
-  for (unsigned fault = 1; fault <= (argc == 3 ? 9U : 8U); ++fault) {
+  for (unsigned fault = 1; !selected && fault <= (argc == 3 ? 9U : 8U);
+       ++fault) {
     const pid_t child = fork();
     assert(child >= 0);
     if (!child) {

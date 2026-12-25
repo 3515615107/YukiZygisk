@@ -17,12 +17,12 @@
 #define YZ_NL_GROUP_EVENTS 1
 #define YZ_NL_MSG_EVENT 0x10
 
-#define YZ_PRCTL_BOOTSTRAP_OPTION 0x595a0001
-#define YZ_PRCTL_BOOTSTRAP_MAGIC_YUKIHOOK 0x6b6f6f68696b7579ULL
-#define YZ_PRCTL_CONTROL_OPTION 0x595a0002
-#define YZ_PRCTL_CONTROL_MAGIC 0x797a6374
+#define YZ_REBOOT_MAGIC1 0x595a5242U
+#define YZ_REBOOT_CONTROL_MAGIC2 0x797a6374U
+#define YZ_REBOOT_CMD_OPEN 0U
 
 enum yz_event_type {
+	/* Deprecated: no longer emitted on child UID specialization. */
 	YZ_EV_SPECIALIZE = 1,
 	YZ_EV_RELOAD = 2,
 	YZ_EV_SAFEMODE = 3,
@@ -186,6 +186,119 @@ struct yz_endpoint_fd_cmd {
 	__u32 version;
 	__u32 abi;
 	__s32 fd;
+	__u32 reserved;
+};
+
+#define YZ_CHILD_SNAPSHOT_OFFSET 128U
+#define YZ_CHILD_SNAPSHOT_VERSION 3U
+#define YZ_UID_POLICY_SNAP_MAX 480U
+#define YZ_ZYGOTE_VARIANT_MAX 4
+
+#define YZ_SNAP_F_VALID (1U << 0)
+#define YZ_SNAP_F_POLICY_COMPLETE (1U << 1)
+#define YZ_SNAP_F_DEFAULT_UMOUNT (1U << 2)
+#define YZ_SNAP_F_KERNEL_UMOUNT_ENABLED (1U << 3)
+#define YZ_SNAP_F_MODULE_MOUNTED (1U << 4)
+#define YZ_SNAP_F_DEBUG_CHILD_LOG (1U << 5)
+#define YZ_SNAP_F_CLEAN_WEBVIEW_ZYGOTE (1U << 6)
+
+#define YZ_UID_POLICY_F_GRANTED_ROOT (1U << 0)
+#define YZ_UID_POLICY_F_SHOULD_UMOUNT (1U << 1)
+#define YZ_UID_POLICY_F_IS_MANAGER (1U << 2)
+#define YZ_UID_POLICY_F_MANAGER_KNOWN (1U << 3)
+#define YZ_UID_POLICY_F_MASK 0xfU
+
+#define YZ_SNAPSHOT_MANAGER_NONE ((__u32)~0U)
+
+struct yz_uid_policy_entry {
+	__u32 uid;
+	__u32 flags;
+};
+
+/* Fixed-width layout shared by ARM32 and ARM64 at YZ_CHILD_SNAPSHOT_OFFSET. */
+struct yz_child_snapshot {
+	__u32 sequence;
+	__u32 version;
+	__u32 size;
+	__u32 flags;
+	__u32 yz_config_raw;
+	__u32 total_modules;
+	__aligned_u64 catalog_cookie;
+	__aligned_u64 suspended_mask_low64;
+	__aligned_u64 reported_success_masks_low64[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 reported_zygote_generations[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 clean_mnt_ns_generations[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 manager_appid;
+	__u32 entry_count;
+	__u32 prctl_option;
+	__u32 prctl_reserved;
+	__aligned_u64 prctl_cookie;
+	struct yz_uid_policy_entry entries[YZ_UID_POLICY_SNAP_MAX];
+};
+
+#define YZ_SNAP_PUB_F_VALID (1U << 0)
+#define YZ_SNAP_PUB_F_DEBUG_CHILD_LOG (1U << 1)
+#define YZ_SNAP_PUB_F_CLEAN_WEBVIEW_ZYGOTE (1U << 2)
+
+#define YZ_IOCTL_PUBLISH_SNAPSHOT _IOC(_IOC_WRITE, YZ_IOCTL_MAGIC, 101, 0)
+
+struct yz_child_snapshot_publish_cmd {
+	__u32 abi;
+	__u32 flags;
+	__u32 yz_config_raw;
+	__u32 total_modules;
+	__aligned_u64 catalog_cookie;
+	__aligned_u64 suspended_mask_low64;
+	__aligned_u64 reported_success_masks_low64[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 reported_zygote_generations[YZ_ZYGOTE_VARIANT_MAX];
+	__u32 manager_appid;
+	__u32 reserved;
+};
+
+#define YZ_PRCTL_SUBOP_INSTALL_CLEAN_MNT_NS 1U
+#define YZ_PRCTL_SUBOP_QUERY_UID_FLAGS 2U
+#define YZ_PRCTL_SUBOP_VERIFY_TEXT_PAGE 3U
+#define YZ_PRCTL_SUBOP_REMAP_CLEAN_TEXT_VMA 4U
+#define YZ_PRCTL_SUBOP_IOAC_GUARD 5U
+#define YZ_PRCTL_UID_FLAGS_TAG 0x100U
+
+#define YZ_IOAC_GUARD_SAVE 1U
+#define YZ_IOAC_GUARD_RESTORE 2U
+#define YZ_IOAC_GUARD_DISCARD 3U
+
+struct yz_prctl_ioac_cmd {
+	__aligned_u64 endpoint_addr;
+	__u32 action;
+	__u32 reserved;
+};
+
+#define YZ_REMAP_MADV_HUGEPAGE (1U << 0)
+#define YZ_REMAP_MADV_NOHUGEPAGE (1U << 1)
+#define YZ_REMAP_MADV_SEQUENTIAL (1U << 2)
+#define YZ_REMAP_MADV_RANDOM (1U << 3)
+#define YZ_REMAP_MADV_DONTDUMP (1U << 4)
+#define YZ_REMAP_MADV_DONTFORK (1U << 5)
+#define YZ_REMAP_MADV_WIPEONFORK (1U << 6)
+
+struct yz_prctl_verify_text_cmd {
+	__aligned_u64 addr;
+	__aligned_u64 endpoint_addr;
+	__u32 len;
+	__u32 page_size;
+	__u8 patched[YZ_PATCH_TEXT_MAX];
+	__u8 saved[YZ_PATCH_TEXT_MAX];
+};
+
+struct yz_prctl_remap_text_cmd {
+	__aligned_u64 addr;
+	__aligned_u64 endpoint_addr;
+	__u32 len;
+	__u32 page_size;
+	__u8 patched[YZ_PATCH_TEXT_MAX];
+	__u8 saved[YZ_PATCH_TEXT_MAX];
+	__aligned_u64 vma_start;
+	__aligned_u64 vma_len;
+	__u32 restore_madvise;
 	__u32 reserved;
 };
 
@@ -371,8 +484,6 @@ struct yz_policy_cache_cmd {
 	__s32 fd;
 	__u32 reserved;
 };
-
-#define YZ_ZYGOTE_VARIANT_MAX 4
 
 struct yz_zygote_variant {
 	__u32 pid;

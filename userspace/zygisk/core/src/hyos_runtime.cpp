@@ -8,9 +8,11 @@
  */
 
 #include "hyos_runtime.hpp"
+#include "checked_storage.hpp"
+#include "connector_runtime.hpp"
 #include "linker_runtime.hpp"
-#include "plt_lifecycle.hpp"
-#include <yukiplt.hpp>
+#include "module_exceptions.hpp"
+#include <yukiconnector.hpp>
 
 #include "log.hpp"
 
@@ -27,9 +29,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <string>
 #include <string_view>
-#include <vector>
+#include <type_traits>
+#include <utility>
 
 namespace yukizygisk::hyos {
 namespace {
@@ -65,13 +67,13 @@ struct RegisteredModule {
   const linker::Library *library;
 };
 
-std::vector<RegisteredModule> g_modules;
+CheckedVector<RegisteredModule> g_modules;
 
 yukiplt::NamedImage g_target_image{};
 yukiplt::HookHandle g_hook_handle;
 yukiplt::OperationDiagnostic g_install_diagnostic;
 yukiplt::OperationDiagnostic g_restore_diagnostic;
-bool g_recovery = false;
+int g_recovery = 0;
 bool g_available = false;
 bool g_registration_open = false;
 bool g_hooks_ready = false;
@@ -83,6 +85,7 @@ ReportCallbackFn g_report_callback = nullptr;
 void (*g_recover_plt)() = nullptr;
 const NativeModuleBinding *g_registering_binding = nullptr;
 const linker::Library *g_registering_library = nullptr;
+size_t g_registration_start = 0;
 int g_child_control_session = -1;
 std::atomic_flag g_child_control_lock = ATOMIC_FLAG_INIT;
 std::atomic_flag g_fork_lock = ATOMIC_FLAG_INIT;
@@ -149,7 +152,7 @@ void dispatch_specialized(const char *se_info, const char *package_name) {
   if (!g_hooks_ready || !g_child_ready || g_child_dispatched)
     return;
   g_child_dispatched = true;
-  plt_lifecycle::ExternalScope external;
+  yukiconnector::stealth::ExternalScope external;
   if (!external) {
     ZLOGE("HyperOS callback barrier: errno=%d", external.error());
     return;
@@ -166,18 +169,25 @@ void dispatch_specialized(const char *se_info, const char *package_name) {
       .se_info = g_se_info,
   };
   for (const auto &entry : g_modules) {
-    if (!plt_lifecycle::dispatch_allowed())
+    if (!yukiconnector::stealth::dispatch_allowed())
       return;
     if (entry.library == nullptr)
       continue;
     linker::Execution execution(*entry.library);
     if (!execution)
       continue;
-    entry.module.onAppSpecialized(&args);
-    if (!plt_lifecycle::dispatch_allowed())
+    const bool completed = module_exceptions::on_app_specialized(
+        entry.module.onAppSpecialized, &args);
+    if (!completed)
+      ZLOGE("HyperOS onAppSpecialized threw: module=%u; callback not reported",
+            entry.binding != nullptr ? entry.binding->load().index
+                                     : UINT32_MAX);
+    if (!yukiconnector::stealth::dispatch_allowed())
       return;
     if (g_recover_plt != nullptr)
       g_recover_plt();
+    if (!completed)
+      continue;
     if (g_report_callback != nullptr && entry.binding != nullptr) {
       const auto binding = entry.binding->load();
       if (binding.index != UINT32_MAX)
@@ -196,7 +206,7 @@ pid_t replacement_fork() {
   const int control_session =
       g_open_control_session != nullptr ? g_open_control_session() : -1;
   const pid_t result =
-      yukizygisk::plt_lifecycle::fork_process(g_original_fork.load());
+      yukizygisk::connector::fork_process(g_original_fork.load());
   const int fork_error = errno;
   if (result == 0) {
     g_fork_lock.clear(std::memory_order_release);
@@ -225,7 +235,8 @@ int replacement_setcontext(uid_t uid, bool is_system_server,
 }
 
 int register_module(const void *module_pointer) {
-  if (!g_registration_open || module_pointer == nullptr)
+  if (!g_registration_open || g_registering_binding == nullptr ||
+      g_registering_library == nullptr || module_pointer == nullptr)
     return ZN_FAILED;
   const auto *module =
       static_cast<const ZygiskNextHyosModule *>(module_pointer);
@@ -233,8 +244,10 @@ int register_module(const void *module_pointer) {
       module->onAppSpecialized == nullptr)
     return ZN_FAILED;
 
-  g_modules.push_back({*module, g_registering_binding, g_registering_library});
-  return ZN_SUCCESS;
+  return g_modules.try_push_back(
+             {*module, g_registering_binding, g_registering_library})
+             ? ZN_SUCCESS
+             : ZN_FAILED;
 }
 
 const ZygiskNextRuntime g_runtime = {
@@ -247,9 +260,9 @@ bool restore_runtime_hooks() {
   if (!g_hook_handle.valid())
     return true;
   yukiplt::SlotReport slots[2];
-  const auto error = yukizygisk::plt_lifecycle::unhook(g_hook_handle, slots, 2,
-                                                       &g_restore_diagnostic);
-  yukizygisk::plt_lifecycle::set_recovery(g_recovery, g_hook_handle.valid());
+  const auto error = yukiconnector::stealth::unhook(g_hook_handle, slots, 2,
+                                                    &g_restore_diagnostic);
+  yukiconnector::stealth::set_recovery(g_recovery, g_hook_handle.valid());
   if (!error.ok())
     ZLOGE("HyperOS restoration: %s cause=%s errno=%d consumed=%d",
           yukiplt::error_name(error.code),
@@ -279,31 +292,28 @@ bool initialize(OpenControlSessionFn open_control_session,
 
   g_registering_library = nullptr;
 
-  yukizygisk::plt_lifecycle::Operation operation;
+  yukiconnector::stealth::Operation operation;
   if (!operation)
     return false;
-  try {
-    auto images = yukiplt::find_images(
-        {yukiplt::ImageMatch::kMainExecutable, nullptr, 0});
-    if (!images || images.value().size() != 1)
-      return false;
-    char executable[512];
-    const ssize_t length =
-        readlink("/proc/self/exe", executable, sizeof(executable));
-    if (length <= 0 || static_cast<size_t>(length) >= sizeof(executable) ||
-        std::string_view(executable, static_cast<size_t>(length)) !=
-            kSpawnerPath)
-      return false;
-    g_target_image = std::move(images.value().front());
-    g_available = true;
-    g_registration_open = true;
-    ZLOGI("HyperOS Rust Runtime detected at %p",
-          reinterpret_cast<void *>(g_target_image.image.load_bias));
-    return true;
-  } catch (...) {
-    ZLOGE("HyperOS discovery failed");
+  // The SDK reports allocation failures in Result. Moving the owned result
+  // into the existing record must not allocate.
+  static_assert(std::is_nothrow_move_assignable_v<yukiplt::NamedImage>);
+  auto images =
+      yukiplt::find_images({yukiplt::ImageMatch::kMainExecutable, nullptr, 0});
+  if (!images || images.value().size() != 1)
     return false;
-  }
+  char executable[512];
+  const ssize_t length =
+      readlink("/proc/self/exe", executable, sizeof(executable));
+  if (length <= 0 || static_cast<size_t>(length) >= sizeof(executable) ||
+      std::string_view(executable, static_cast<size_t>(length)) != kSpawnerPath)
+    return false;
+  g_target_image = std::move(images.value()[0]);
+  g_available = true;
+  g_registration_open = true;
+  ZLOGI("HyperOS Rust Runtime detected at %p",
+        reinterpret_cast<void *>(g_target_image.image.load_bias));
+  return true;
 #endif
 }
 
@@ -318,7 +328,7 @@ bool release_idle_storage() {
   g_report_callback = nullptr;
   g_recover_plt = nullptr;
   end_module_registration();
-  std::vector<RegisteredModule>().swap(g_modules);
+  CheckedVector<RegisteredModule>().swap(g_modules);
   g_target_image = {};
   return true;
 }
@@ -334,7 +344,7 @@ bool install_registered_hooks() {
   const size_t count = registered_module_count();
   if (!g_available || count == 0)
     return true;
-  yukizygisk::plt_lifecycle::Operation operation;
+  yukiconnector::stealth::Operation operation;
   if (!operation)
     return false;
   if (g_hooks_ready)
@@ -342,7 +352,7 @@ bool install_registered_hooks() {
   if (g_hook_handle.valid() ||
       g_install_diagnostic.stage >= yukiplt::OperationStage::kCommit)
     return false;
-  const auto captured = yukizygisk::plt_lifecycle::capture_maps();
+  const auto captured = yukiconnector::stealth::capture_maps();
   if (!captured.ok()) {
     ZLOGE("HyperOS maps: %s errno=%d", yukiplt::error_name(captured.code),
           captured.sys_errno);
@@ -356,11 +366,11 @@ bool install_registered_hooks() {
        g_original_setcontext.output_address()}};
   yukiplt::SlotReport slots[2];
   auto result = yukiplt::hook_batch_nonnull_named_cached(
-      yukizygisk::plt_lifecycle::maps_cache(), g_target_image, requests, 2,
-      slots, &g_install_diagnostic);
+      yukiconnector::stealth::maps_cache(), g_target_image, requests, 2, slots,
+      &g_install_diagnostic);
   g_hook_handle = std::move(result.handle);
-  yukizygisk::plt_lifecycle::set_recovery(
-      g_recovery, !result.ok() && g_hook_handle.valid());
+  yukiconnector::stealth::set_recovery(g_recovery,
+                                       !result.ok() && g_hook_handle.valid());
   bool control_ready = false;
   if (result.ok() && g_open_control_session != nullptr) {
     const int session = g_open_control_session();
@@ -389,7 +399,7 @@ bool original_output_allowed(void **output) {
     return true;
   yukiplt::SlotReport slots[2];
   size_t count = 0;
-  if (!yukiplt::query_cached(yukizygisk::plt_lifecycle::maps_cache(),
+  if (!yukiplt::query_cached(yukiconnector::stealth::maps_cache(),
                              g_hook_handle, slots, 2, &count)
            .ok() ||
       count != 2)
@@ -428,11 +438,17 @@ void begin_module_registration(const NativeModuleBinding *binding,
                                const linker::Library *library) {
   g_registering_binding = binding;
   g_registering_library = library;
+  g_registration_start = g_modules.size();
 }
 
-void end_module_registration() {
+void end_module_registration(bool completed) {
+  if (!completed) {
+    while (g_modules.size() > g_registration_start)
+      g_modules.pop_back();
+  }
   g_registering_binding = nullptr;
   g_registering_library = nullptr;
+  g_registration_start = g_modules.size();
 }
 
 } // namespace yukizygisk::hyos
