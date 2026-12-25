@@ -84,8 +84,23 @@ jobs:
           ref: ${{ env.KERNEL_REF }}
           path: kernel-src
           fetch-depth: 1
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+
+      - name: Fetch pinned kernel submodules
+        working-directory: kernel-src
+        run: |
+          set -euo pipefail
+          git submodule init
+          # The old fork URLs in this historical commit moved; the pinned
+          # gitlinks live in the upstream repositories now.
+          git config submodule.KernelSU.url "https://github.com/Baka-SU/BakaSU.git"
+          git config submodule.AnyKernel3.url "https://github.com/osm0sis/AnyKernel3.git"
+          git config submodule.Baseband-guard.url "https://github.com/vc-teahouse/Baseband-guard.git"
+          git config "submodule.fs/hybridmount.url" "https://github.com/Hybrid-Mount/meta-hybrid_mount.git"
+          git config submodule.Lineage_Hide.url "https://github.com/3515615107/Lineage_Hide.git"
+          git submodule update --init --recursive
+          git submodule status
 
       - name: Install build dependencies
         run: |
