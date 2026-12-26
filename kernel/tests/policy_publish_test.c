@@ -10,6 +10,8 @@
 typedef uint16_t u16;
 typedef uint32_t u32;
 #define U16_MAX UINT16_MAX
+#define KERNEL_VERSION(a, b, c) (((a) << 16) | ((b) << 8) | (c))
+#define LINUX_VERSION_CODE KERNEL_VERSION(5, 10, 0)
 #define YZ_LEGACY_INDIRECT_CALL __attribute__((noinline))
 #define pr_debug(...) ((void)0)
 #define pr_warn_ratelimited(...) (++warnings)
@@ -54,6 +56,7 @@ struct policydb {
 		u32 nprim;
 	} p_types;
 	u32 allowed;
+	u32 attr_allowed;
 };
 struct selinux_policy {
 	struct policydb policydb;
@@ -70,6 +73,10 @@ static struct {
 	struct test_mutex policy_mutex;
 } state = {.policy = &policies[0], .policy_mutex = TEST_MUTEX_INITIALIZER};
 #define yz_selinux_state (&state)
+#define yz_policy_state_locked() (state.policy)
+#define yz_policy_state_assert_locked() lockdep_assert_held(&state.policy_mutex)
+#define yz_policy_state_lock() mutex_lock(&state.policy_mutex)
+#define yz_policy_state_unlock() mutex_unlock(&state.policy_mutex)
 static struct test_mutex yz_policy_lock = TEST_MUTEX_INITIALIZER;
 static struct test_mutex yz_fixed_lock = TEST_MUTEX_INITIALIZER;
 static bool yz_fixed_latched, yz_unregister_policy_notifier = true;
@@ -121,9 +128,12 @@ static int yz_policy_apply_av(struct policydb *db, const struct yz_policy_key *k
 	return 0;
 }
 
-static u32 yz_policy_base_direct_allowed_av(const struct yz_policy_key *k)
+u32 yz_policy_temp_owned_av_locked(const struct yz_policy_key *key);
+
+static u32 yz_policy_base_permanent_allowed_av(const struct yz_policy_key *k)
 {
-	return state.policy->policydb.allowed;
+	return (state.policy->policydb.allowed & ~yz_policy_temp_owned_av_locked(k)) |
+	       state.policy->policydb.attr_allowed;
 }
 
 static bool host_advance(struct policydb *new_db, struct policydb *old_db, u32 old_gen, u32 new_gen)
@@ -219,6 +229,13 @@ int main(void)
 	assert(yz_policy_base_commit_allow_locked(&key, 2, &bad_key, 4, NULL, 0, NULL, 0) ==
 	       -EINVAL);
 	assert(!advances && !publications && state.policy->policydb.allowed == 1);
+	{
+		u32 lease = 99, commit = 99;
+		state.policy->policydb.attr_allowed = 2;
+		assert(!yz_policy_temp_plan_allow_locked(&key, 3, &lease, &commit));
+		assert(lease == 0 && commit == 0);
+		state.policy->policydb.attr_allowed = 0;
+	}
 	yz_policy_base_unlock();
 
 	grant();
